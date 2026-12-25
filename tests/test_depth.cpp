@@ -322,6 +322,16 @@ int main() {
       ++failures;
     }
     if (sd.measure_row_offset(left, noise)) { std::printf("FAIL row offset of unrelated images\n"); ++failures; }
+    // A small object in front of a background that does not match.
+    cv::Mat small_l(left.size(), CV_8U), small_r = noise.clone();
+    cv::randu(small_l, 0, 255);
+    const cv::Rect object(700, 400, 300, 240);
+    left(object).copyTo(small_l(object));
+    const cv::Rect seen(object.x - static_cast<int>(F * baseline / z), object.y, object.width, object.height);
+    shifted(seen).copyTo(small_r(seen));
+    const auto object_only = sd.measure_row_offset(small_l, small_r);
+    std::printf("row offset of a small object: %.3f px (expected 3)\n", object_only.value_or(99));
+    if (std::abs(object_only.value_or(99) - 3) > 0.1) { std::printf("FAIL row offset of a small object\n"); ++failures; }
     DepthParams p;
     p.row_offset_px = three.value_or(0);
     const StereoDepth corrected(m, {W, H}, p);

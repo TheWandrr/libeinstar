@@ -104,6 +104,8 @@ class AlignedDepth {
       }
       settled_ = found_.size() >= 5;
       if (settled_) std::printf("IR images line up with a row offset of %.2f px\n", params_.row_offset_px);
+    } else if (++misses_ == 20 && found_.empty()) {
+      std::fprintf(stderr, "cannot measure the IR images' row offset yet: too little in view; depth may be poor\n");
     }
     return depth_;
   }
@@ -122,6 +124,7 @@ class AlignedDepth {
   DepthParams params_;
   bool settled_;
   std::vector<double> found_;
+  int misses_ = 0;
   std::shared_ptr<const StereoDepth> depth_;
 };
 

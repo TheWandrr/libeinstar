@@ -264,11 +264,11 @@ void StereoDepth::rectify(const cv::Mat& left, const cv::Mat& right, cv::Mat& lr
 }
 
 std::optional<double> StereoDepth::measure_row_offset(const cv::Mat& ir_left, const cv::Mat& ir_right) const {
-  constexpr int kHalf = 10, kStep = 24;        // patches of 21 x 21 scaled pixels, on a grid
+  constexpr int kHalf = 10, kStep = 12;        // patches of 21 x 21 scaled pixels, on a grid
   constexpr double kMinContrast = 4;           // grey levels
   constexpr double kMinScore = 0.8;            // correlation of a match
   constexpr double kMaxOffset = 12;            // native pixels
-  constexpr std::size_t kMinFound = 30;
+  constexpr std::size_t kMinVotes = 25;        // patches that agree
   constexpr double kStretches[] = {1.0, 0.8, 0.64};  // of the right image, for slanted surfaces
   cv::Mat l, r;
   rectify(left_ == kIrLeftCamera ? ir_left : ir_right, left_ == kIrLeftCamera ? ir_right : ir_left, l, r);
@@ -308,11 +308,20 @@ std::optional<double> StereoDepth::measure_row_offset(const cv::Mat& ir_left, co
     }
   });
   offsets.erase(std::remove_if(offsets.begin(), offsets.end(), [](double x) { return std::isnan(x); }), offsets.end());
-  if (offsets.size() < kMinFound) return std::nullopt;
-  std::nth_element(offsets.begin(), offsets.begin() + offsets.size() / 2, offsets.end());
-  const double median = offsets[offsets.size() / 2];
-  const auto agree = std::count_if(offsets.begin(), offsets.end(), [&](double x) { return std::abs(x - median) < 0.5; });
-  if (agree < static_cast<std::ptrdiff_t>(offsets.size() * 6 / 10)) return std::nullopt;
+  // The scene may fill a small part of the view, and patches of the dark rest
+  // match anywhere: take the row offset most of them share, if it stands out.
+  std::sort(offsets.begin(), offsets.end());
+  const double width = 1.0 * params_.scale;  // of a peak: 1 native pixel
+  const auto count_from = [&](std::size_t i) {
+    return std::lower_bound(offsets.begin() + i, offsets.end(), offsets[i] + width) - offsets.begin() - i;
+  };
+  std::size_t peak = 0, votes = 0, others = 0;
+  for (std::size_t i = 0; i < offsets.size(); ++i)
+    if (const std::size_t n = count_from(i); n > votes) votes = n, peak = i;
+  for (std::size_t i = 0; i < offsets.size(); ++i)
+    if (std::abs(offsets[i] - offsets[peak]) > 1.5 * width) others = std::max(others, count_from(i));
+  if (votes < kMinVotes || votes < 3 * others) return std::nullopt;
+  const double median = offsets[peak + votes / 2];
   return params_.row_offset_px + median / params_.scale;
 }
 

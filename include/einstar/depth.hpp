@@ -141,7 +141,7 @@ class StereoDepth {
 
   // The row offset (DepthParams::row_offset_px, this object's included) that
   // lines the images of a scene up, from patches of the left image found in
-  // the right one. nullopt when too little is found or it does not agree. It
+  // the right one. nullopt when no offset stands out among them. It
   // belongs to the scanner, so the median over a few images serves a scan.
   std::optional<double> measure_row_offset(const cv::Mat& ir_left, const cv::Mat& ir_right) const;
 
