@@ -94,10 +94,23 @@ einstar-rgbd ~/scans/box                          # Ctrl-C to stop
 python3 tools/einstar_fusion.py ~/scans/box --follow
 ```
 
-`einstar-rgbd --range close|normal|far` limits the depth to 130-350, 200-600
+`einstar-rgbd --range close|normal|far` limits the depth to 130-350, 170-600
 or 400-1400 mm; give the fusion a matching `--max-depth-mm`. Depth noise on a
 flat wall (with `--refine`, spread around a flat patch) was 0.05 mm at 200 mm, 0.09 mm at 400 mm, 0.26 mm at 640 mm and about
 1.1 mm at 1050 mm, the farthest tried.
+
+While scanning live, `einstar-rgbd` writes `light.jpg` into its folder: how the
+scanner's infrared light falls on the scene, red where it is too bright to find
+the surface (bare metal, gloss, markers) and blue where it is too dark (black
+things, or too far away). What stays blue or red however the scanner is held
+needs matting spray. When the scanner is so near that it finds no depth, the
+lamp is red.
+
+The light of the room hardly matters for depth: in daylight, the
+infrared cameras saw almost nothing of it (17 of 255 at most, with a dark level
+of 12) with the scanner's own light off. Colours are another matter: there, more
+than half of the light on an object may be the room's. For even and true
+colours keep direct sun off the object and dim the room.
 
 The preview shows the colour view with the distance to the surface in the
 centre box (green when in range) and the tracking state, next to the model

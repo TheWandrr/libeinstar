@@ -6,7 +6,7 @@
 // Live scans use ScanSettings' defaults, or with --exstar-lighting EXStar's
 // lighting and 3:1 trigger ratio from a V2.10 unit (ScanSettings::exstar_v210).
 //
-// --range close|normal|far limits the scan to 130-350, 200-600 or 400-1400 mm
+// --range close|normal|far limits the scan to 130-350, 170-600 or 400-1400 mm
 // (default 130-800) and makes the distance lamp green in the middle of that.
 // Depth inside is as with the default range, but found faster, as there is
 // less to search. tools/einstar_fusion.py needs a --max-depth-mm to match.
@@ -35,6 +35,10 @@
 // unless --calib is given, keeps the IR exposure steady with AutoExposure and
 // runs until Ctrl-C or --seconds. --save-raw DIR also keeps the camera images
 // behind each frame (4 MB each), to make the depth again later with --replay.
+// While scanning live, OUT_DIR/light.jpg shows how the infrared light falls on
+// the scene now: red where it is too bright for depth, blue where too dark.
+// OUT_DIR/near is there while the scanner is too near for depth, with the
+// distance in mm.
 // The lamp on the back of the scanner shows the distance to what is in the
 // middle of the view: blue = move closer, green = good, red = move away
 // (distance_lamp), off = no depth there.
@@ -77,6 +81,7 @@
 #include "einstar/depth.hpp"
 #include "einstar/device.hpp"
 #include "einstar/exposure.hpp"
+#include "einstar/light.hpp"
 
 using namespace einstar;
 namespace fs = std::filesystem;
@@ -169,7 +174,7 @@ struct ScanRange {
 };
 constexpr ScanRange kRanges[] = {
     {"close", 130, 350, 160, 300},
-    {"normal", 200, 600, 250, 500},
+    {"normal", 170, 600, 250, 500},
     {"far", 400, 1400, 500, 1100},
 };
 
@@ -268,6 +273,8 @@ class Writer {
       << (cy + 0.5) / 2 - 0.5 << ' ' << kWidth / 2 << ' ' << kHeight / 2 << '\n';
   }
 
+  // Keep light.jpg up to date (see light_view).
+  void show_light() { light_ = true; }
   // Also keep the camera images of every frame, in the format of --replay.
   void save_raw_to(fs::path dir) { raw_dir_ = std::move(dir); }
 
@@ -297,6 +304,7 @@ class Writer {
           markers << -p.x << ' ' << -p.y << ' ' << p.z << '\n';
       }
     });
+    if (light_) draw_light(left);
     const cv::Mat depth_mm = depth->depth_in_color(left, right);
     cv::Mat d16, d;
     depth_mm.convertTo(d16, CV_16U, 10.0);
@@ -305,8 +313,9 @@ class Writer {
     const fs::path tmp = s.keep ? file(".d_tmp_%05d.png", n) : file(".now_d_%05d.png", shown);
     cv::imwrite(tmp.string(), d);
     rest.get();
-    const Written w{s.keep, static_cast<double>(cv::countNonZero(depth_mm)) / static_cast<double>(depth_mm.total()),
-                    middle_distance(depth_mm)};
+    double distance = middle_distance(depth_mm);
+    if (light_) distance = too_near(distance, *depth, left, right);
+    const Written w{s.keep, static_cast<double>(cv::countNonZero(depth_mm)) / static_cast<double>(depth_mm.total()), distance};
     std::unique_lock<std::mutex> lock(mutex_);
     if (!s.keep) {
       fs::rename(file(".now_c_%05d.png", shown), dir_ / "now_c.png");
@@ -334,7 +343,8 @@ class Writer {
   }
   void finish() {
     std::error_code ec;
-    for (const char* name : {"now_c.png", "now_d.png"}) fs::remove(dir_ / name, ec);
+    if (drawing_.valid()) drawing_.wait();
+    for (const char* name : {"now_c.png", "now_d.png", "light.jpg", "near"}) fs::remove(dir_ / name, ec);
     std::ofstream(dir_ / "done") << count() << '\n';
   }
 
@@ -343,6 +353,47 @@ class Writer {
     char name[32];
     std::snprintf(name, sizeof name, pattern, n);
     return dir_ / name;
+  }
+
+  // Without depth in the middle of the view the scanner may be too near: its
+  // distance then, for the lamp and OUT_DIR/near.
+  double too_near(double distance, const StereoDepth& depth, const cv::Mat& left, const cv::Mat& right) {
+    const std::unique_lock<std::mutex> lock(near_mutex_, std::try_to_lock);
+    if (!lock) return distance > 0 ? distance : 0;
+    const auto now = std::chrono::steady_clock::now();
+    const double before = near_mm_;
+    if (distance > 0) near_mm_ = 0;
+    else if (now - near_at_ > std::chrono::milliseconds(200)) {  // it takes a while
+      near_at_ = now;
+      near_mm_ = depth.near_distance(left, right).value_or(0);
+    }
+    std::error_code ec;
+    if (near_mm_ > 0 && near_mm_ != before) {
+      std::ofstream(dir_ / ".near_tmp") << near_mm_ << '\n';
+      fs::rename(dir_ / ".near_tmp", dir_ / "near", ec);
+    } else if (near_mm_ == 0 && before > 0) {
+      fs::remove(dir_ / "near", ec);
+    }
+    return distance > 0 ? distance : near_mm_;
+  }
+
+  // `ir` in calibration orientation. Now and then is enough to look at.
+  // No frame waits for it.
+  void draw_light(const cv::Mat& ir) {
+    const std::unique_lock<std::mutex> lock(light_mutex_, std::try_to_lock);
+    const auto now = std::chrono::steady_clock::now();
+    if (!lock || now - lit_ < std::chrono::milliseconds(200)) return;
+    if (drawing_.valid() && drawing_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    lit_ = now;
+    drawing_ = std::async(std::launch::async, [this, ir] {
+      cv::Mat upright;
+      cv::rotate(light_view(ir).picture, upright, cv::ROTATE_180);
+      const fs::path tmp = dir_ / ".light_tmp.jpg";
+      if (cv::imwrite(tmp.string(), upright, {cv::IMWRITE_JPEG_QUALITY, 90})) {
+        std::error_code ec;
+        fs::rename(tmp, dir_ / "light.jpg", ec);
+      }
+    });
   }
 
   void save_raw(const FrameSet& s, int n) {
@@ -363,7 +414,12 @@ class Writer {
   std::atomic<bool> raw_failed_{false};
   AlignedDepth& depth_;
   std::optional<ColorCorrection> colors_;
-  bool markers_;
+  bool markers_, light_ = false;
+  std::mutex light_mutex_, near_mutex_;
+  std::chrono::steady_clock::time_point near_at_{};
+  double near_mm_ = 0;
+  std::chrono::steady_clock::time_point lit_{};
+  std::future<void> drawing_;
   int n_ = 0;
   std::atomic<int> shown_{0};
 };
@@ -696,6 +752,7 @@ int main(int argc, char** argv) {
   }
   Writer writer(out, *depth, colors, markers);
   if (!raw_dir.empty()) writer.save_raw_to(raw_dir);
+  if (dev) writer.show_light();
   const int rc = dev ? live(*dev, writer, settings, range, seconds, buttons ? fs::path(out) : fs::path()) : replay(writer, *depth, replay_dir);
   writer.finish();
   std::printf("wrote %d frames to %s\n", writer.count(), out.c_str());
