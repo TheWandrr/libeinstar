@@ -34,14 +34,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
-#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "einstar/calibration.hpp"
 #include "einstar/depth.hpp"
@@ -76,47 +81,111 @@ class Writer {
       << (cy + 0.5) / 2 - 0.5 << ' ' << kWidth / 2 << ' ' << kHeight / 2 << '\n';
   }
 
-  // Returns the share of the frame with depth.
-  double write(const FrameSet& s) {
+  // Writes frame n and returns its share with depth. Frames may be written
+  // from several threads; they appear in the directory in order.
+  double write(const FrameSet& s, int n) {
     cv::Mat left, right;
     for (unsigned stream = 0; stream < 2; ++stream)
       (calibration_index_for_stream(stream) == kIrLeftCamera ? left : right) =
           to_calibration_orientation(s.ir[stream], stream);
+    // The colour image and the markers don't depend on the matching, which
+    // takes the longest: do them meanwhile.
+    auto rest = std::async(std::launch::async, [&] {
+      cv::Mat c;
+      const cv::Mat rgb = depth_.undistort_color(color_in_calibration_orientation(s.color));
+      cv::resize(rgb, c, {kWidth / 2, kHeight / 2}, 0, 0, cv::INTER_AREA);
+      cv::rotate(c, c, cv::ROTATE_180);
+      cv::imwrite(file("c_%05d.png", n).string(), c);
+      // Markers in the same upright camera frame as the images (the 180
+      // degree turn negates x and y).
+      if (markers_) {
+        std::ofstream markers(file("m_%05d.txt", n));
+        for (const auto& p : depth_.markers_in_color(left, right))
+          markers << -p.x << ' ' << -p.y << ' ' << p.z << '\n';
+      }
+    });
     const cv::Mat depth_mm = depth_.depth_in_color(left, right);
-    cv::Mat d16, d, rgb, c;
+    cv::Mat d16, d;
     depth_mm.convertTo(d16, CV_16U, 10.0);
     cv::resize(d16, d, {kWidth / 2, kHeight / 2}, 0, 0, cv::INTER_NEAREST);
     cv::rotate(d, d, cv::ROTATE_180);
-    rgb = depth_.undistort_color(color_in_calibration_orientation(s.color));
-    cv::resize(rgb, c, {kWidth / 2, kHeight / 2}, 0, 0, cv::INTER_AREA);
-    cv::rotate(c, c, cv::ROTATE_180);
-    char name[32];
-    std::snprintf(name, sizeof name, "c_%05d.png", n_);
-    cv::imwrite((dir_ / name).string(), c);
-    // Markers in the same upright camera frame as the images (the 180 degree
-    // turn negates x and y), written before the depth image completes the set.
-    if (markers_) {
-      std::snprintf(name, sizeof name, "m_%05d.txt", n_);
-      std::ofstream markers(dir_ / name);
-      for (const auto& p : depth_.markers_in_color(left, right)) markers << -p.x << ' ' << -p.y << ' ' << p.z << '\n';
-    }
-    std::snprintf(name, sizeof name, "d_%05d.png", n_);
-    const fs::path tmp = dir_ / ".d_tmp.png";
+    const fs::path tmp = file(".d_tmp_%05d.png", n);
     cv::imwrite(tmp.string(), d);
-    fs::rename(tmp, dir_ / name);
+    rest.get();
+    // The depth image completes the set, after those of all earlier frames.
+    std::unique_lock<std::mutex> lock(mutex_);
+    turn_.wait(lock, [&] { return n_ == n || stopped_; });
+    if (stopped_) return 0;
+    fs::rename(tmp, file("d_%05d.png", n));
     ++n_;
+    turn_.notify_all();
     return static_cast<double>(cv::countNonZero(depth_mm)) / static_cast<double>(depth_mm.total());
   }
 
-  int count() const { return n_; }
-  void finish() { std::ofstream(dir_ / "done") << n_ << '\n'; }
+  // After a failed write: later frames must not wait for it.
+  void stop() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stopped_ = true;
+    turn_.notify_all();
+  }
+  int count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return n_;
+  }
+  void finish() { std::ofstream(dir_ / "done") << count() << '\n'; }
 
  private:
+  fs::path file(const char* pattern, int n) const {
+    char name[32];
+    std::snprintf(name, sizeof name, pattern, n);
+    return dir_ / name;
+  }
+
+  mutable std::mutex mutex_;
+  std::condition_variable turn_;
+  bool stopped_ = false;
   fs::path dir_;
   const StereoDepth& depth_;
   bool markers_;
   int n_ = 0;
 };
+
+// Writes the frame sets next() returns until it returns none. next() is not
+// called concurrently, but from several threads. done(coverage), if given, is
+// called after each frame in the same way.
+void process(Writer& writer, const std::function<std::optional<FrameSet>()>& next,
+             const std::function<void(double)>& done = {}) {
+  // Two at a time: while one is matched on the GPU, the CPU prepares the next.
+  constexpr int kWorkers = 2;
+  std::mutex next_mutex, done_mutex;
+  std::atomic<bool> failed{false};
+  int taken = 0;
+  auto work = [&] {
+    try {
+      while (!failed) {
+        std::optional<FrameSet> set;
+        int n;
+        {
+          std::lock_guard<std::mutex> lock(next_mutex);
+          set = next();
+          if (!set) return;
+          n = taken++;
+        }
+        const double coverage = writer.write(*set, n);
+        std::lock_guard<std::mutex> lock(done_mutex);
+        if (done && !failed) done(coverage);
+      }
+    } catch (...) {
+      failed = true;
+      writer.stop();
+      throw;
+    }
+  };
+  std::vector<std::future<void>> workers;
+  for (int i = 0; i < kWorkers; ++i) workers.push_back(std::async(std::launch::async, work));
+  for (auto& w : workers) w.wait();
+  for (auto& w : workers) w.get();  // rethrows
+}
 
 int replay(Writer& writer, const std::string& dir) {
   std::set<int> ids;
@@ -125,20 +194,24 @@ int replay(Writer& writer, const std::string& dir) {
     if (std::sscanf(e.path().filename().c_str(), "frame_%d_cam%d.pgm", &id, &cam) == 2) ids.insert(id);
   }
   cv::Mat last_color;
-  for (int id : ids) {
-    if (g_stop) break;
-    FrameSet s;
-    for (int cam = 0; cam < 3; ++cam) {
-      char name[64];
-      std::snprintf(name, sizeof name, "/frame_%06d_cam%d.pgm", id, cam);
-      cv::Mat m = cv::imread(dir + name, cv::IMREAD_GRAYSCALE);
-      if (cam < 2) s.ir[cam] = m;
-      else if (!m.empty()) last_color = m;
+  auto it = ids.begin();
+  process(writer, [&]() -> std::optional<FrameSet> {
+    while (it != ids.end() && !g_stop) {
+      const int id = *it++;
+      FrameSet s;
+      for (int cam = 0; cam < 3; ++cam) {
+        char name[64];
+        std::snprintf(name, sizeof name, "/frame_%06d_cam%d.pgm", id, cam);
+        cv::Mat m = cv::imread(dir + name, cv::IMREAD_GRAYSCALE);
+        if (cam < 2) s.ir[cam] = m;
+        else if (!m.empty()) last_color = m;
+      }
+      s.color = last_color;
+      if (s.ir[0].empty() || s.ir[1].empty() || s.color.empty()) continue;
+      return s;
     }
-    s.color = last_color;
-    if (s.ir[0].empty() || s.ir[1].empty() || s.color.empty()) continue;
-    writer.write(s);
-  }
+    return std::nullopt;
+  });
   return 0;
 }
 
@@ -184,24 +257,33 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, int seconds)
     std::fprintf(stderr, "stream failed: %s\n", s.error().message.c_str());
     return 1;
   }
+  const auto stop = [&] {
+    if (auto st = dev.stop_scanning(); !st)
+      std::fprintf(stderr, "stop scanning failed: %s\n", st.error().message.c_str());
+    if (auto st = dev.lights_off(); !st) std::fprintf(stderr, "lights off failed: %s\n", st.error().message.c_str());
+    dev.stop_stream();
+  };
   if (auto st = dev.apply(settings); !st) {
     std::fprintf(stderr, "scan settings failed: %s\n", st.error().message.c_str());
-    dev.stop_stream();
+    stop();
     return 1;
   }
   if (auto st = dev.start_scanning(settings); !st) {
     std::fprintf(stderr, "start scanning failed: %s\n", st.error().message.c_str());
-    dev.stop_stream();
+    stop();
     return 1;
   }
   const AutoExposure ae;
-  std::uint32_t exposure = settings.ir_exposure_us;
+  std::atomic<std::uint32_t> exposure{settings.ir_exposure_us};
   const auto start = std::chrono::steady_clock::now();
-  while (!g_stop && (seconds <= 0 || std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds))) {
+  const auto next_set = [&]() -> std::optional<FrameSet> {
     FrameSet set;
     {
       std::unique_lock<std::mutex> lock(m);
-      if (!ready_cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return !ready.empty(); })) continue;
+      do {
+        if (g_stop || (seconds > 0 && std::chrono::steady_clock::now() - start >= std::chrono::seconds(seconds)))
+          return std::nullopt;
+      } while (!ready_cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return !ready.empty(); }));
       set = std::move(ready.front());
       ready.pop_front();
     }
@@ -209,13 +291,20 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, int seconds)
                               exposure)) {
       if (dev.set_exposure_us(0, *next) && dev.set_exposure_us(1, *next)) exposure = *next;
     }
-    const double coverage = writer.write(set);
-    if (writer.count() % 20 == 0)
-      std::printf("frames %d, depth %.0f%%, IR exposure %u us\n", writer.count(), coverage * 100, exposure);
+    return set;
+  };
+  int written = 0;
+  try {
+    process(writer, next_set, [&](double coverage) {
+      if (++written % 20 == 0)
+        std::printf("frames %d, depth %.0f%%, IR exposure %u us\n", written, coverage * 100, exposure.load());
+    });
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "scan failed: %s\n", e.what());
+    stop();
+    return 1;
   }
-  dev.stop_scanning();
-  dev.lights_off();
-  dev.stop_stream();
+  stop();
   return 0;
 }
 
