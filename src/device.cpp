@@ -466,6 +466,15 @@ Result<int> Device::temperature_raw() {
   return decode_temperature_raw(r.value());
 }
 
+Result<Buttons> Device::read_buttons() {
+  auto r = transact(command(SystemOpcode::Status));
+  if (!r) return r.error();
+  const auto v = reply_value(r.value());
+  if (v.size() < 3) return Error{ErrorCode::BadReply, "status without buttons"};
+  const auto press = [&](std::size_t i) { return v[i] <= 3 ? static_cast<ButtonPress>(v[i]) : ButtonPress::None; };
+  return Buttons{press(0), press(1), press(2)};
+}
+
 Result<std::pair<unsigned, unsigned>> Device::trigger_counts() {
   auto v = query_uint(Opcode::GetTriggerSwitch);
   if (!v) return v.error();

@@ -45,6 +45,7 @@ std::size_t wire_size(Command c) {
       case SystemOpcode::ProductName: return 100;
       case SystemOpcode::Serial:
       case SystemOpcode::FirmwareVersion: return 64;
+      case SystemOpcode::Status: return 50;
       case SystemOpcode::Reboot: return 10;
     }
     return kCommandSize;

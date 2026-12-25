@@ -32,6 +32,7 @@ class FakeScanner final : public Transport {
   std::string firmware = "EinScan10_01_SC130_FX3_V2.14_FPGA_V3.7_EN";
   std::map<std::uint8_t, std::uint32_t> exposure{{1, 5000}, {2, 5000}, {4, 1000}};  // by camera mask
   std::map<std::uint8_t, std::uint16_t> gain{{1, 120}, {2, 120}, {4, 200}};
+  std::array<std::uint8_t, 3> buttons{};  // presses not told yet: -, START/STOP, +
   std::uint8_t trigger_byte = 0;
   std::uint32_t trigger_period = 90000;
   bool require_mask = false;
@@ -168,6 +169,10 @@ class FakeScanner final : public Transport {
         std::uint8_t twelve[12] = {};
         std::copy(serial.begin(), serial.end(), twelve);
         bytes(twelve, sizeof twelve);
+      } else if (p[kOffOpcode] == static_cast<std::uint8_t>(SystemOpcode::Status)) {
+        std::uint8_t status[14] = {};  // each press is told once
+        std::swap_ranges(buttons.begin(), buttons.end(), status);
+        bytes(status, sizeof status);
       } else {
         value(0, 0);
       }

@@ -71,6 +71,12 @@ enum class DistanceLamp : std::uint8_t { Red = 0, Green = 1, Blue = 2, Off = 3 }
 // depth noise grows with the square of the distance.
 DistanceLamp distance_lamp(double distance_mm, double near_mm = 200, double far_mm = 500);
 
+// How a button on the scanner was pressed. The scanner itself tells them apart.
+enum class ButtonPress : std::uint8_t { None = 0, Short = 1, Double = 2, Held = 3 };
+struct Buttons {
+  ButtonPress minus = ButtonPress::None, start_stop = ButtonPress::None, plus = ButtonPress::None;
+};
+
 struct OpenOptions {
   bool allow_writes = false;
   bool mask_commands = false;  // XOR obfuscation; whether firmware expects it is unverified
@@ -113,6 +119,9 @@ class Device {
   Result<std::uint32_t> max_height(unsigned camera);
   Result<std::uint32_t> trigger_period();
   Result<int> temperature_raw();
+  // What was pressed since the last call: each press is reported once, also one
+  // from before the scanner was opened. Works while streaming.
+  Result<Buttons> read_buttons();
   // Frames captured per trigger: {mono (IR), rgb}. {0, 0} means not scanning.
   Result<std::pair<unsigned, unsigned>> trigger_counts();
   // Reads one 4 KiB flash page over the bulk endpoints.

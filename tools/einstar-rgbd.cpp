@@ -36,6 +36,12 @@
 // The lamp on the back of the scanner shows the distance to what is in the
 // middle of the view: blue = move closer, green = good, red = move away
 // (distance_lamp), off = no depth there.
+//
+// With --buttons the START/STOP button on the scanner starts, pauses and goes
+// on; held, it finishes. Until it starts and while it is paused nothing is
+// kept: the lamp blinks, and OUT_DIR/now_c.png and now_d.png show what the
+// scanner sees. OUT_DIR/state holds ready, scanning or paused; the signal
+// SIGUSR1 does the same as a press.
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -64,6 +70,7 @@
 #include <vector>
 
 #include "einstar/calibration.hpp"
+#include "einstar/control.hpp"
 #include "einstar/depth.hpp"
 #include "einstar/device.hpp"
 #include "einstar/exposure.hpp"
@@ -74,12 +81,13 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr int kWidth = 1280, kHeight = 1024;
-std::atomic<bool> g_stop{false};
+std::atomic<bool> g_stop{false}, g_press{false};
 
 // IR pair (indexed by stream camera) and the latest raw Bayer colour frame.
 struct FrameSet {
   cv::Mat ir[2];
   cv::Mat color;
+  bool keep = true;  // false: only to show what the scanner sees
 };
 
 // IR images of the calibration's left and right camera.
@@ -186,7 +194,59 @@ class Lamp {
   bool failed_ = false;
 };
 
+// Follows the START/STOP button.
+class ButtonWatch {
+ public:
+  ButtonWatch(Device& dev, fs::path dir) : dev_(dev), dir_(std::move(dir)) {
+    dev_.read_buttons();  // forget what was pressed before
+    tell();
+    thread_ = std::thread([this] { follow(); });
+  }
+  ~ButtonWatch() {
+    end_ = true;
+    thread_.join();
+    std::error_code ec;
+    fs::remove(dir_ / "state", ec);
+  }
+  bool scanning() const { return state_ == ScanState::Scanning; }
+
+ private:
+  void follow() {
+    int failures = 0;
+    while (!end_) {
+      ButtonPress how = g_press.exchange(false) ? ButtonPress::Short : ButtonPress::None;
+      if (failures < 20) {
+        const auto pressed = dev_.read_buttons();
+        failures = pressed ? 0 : failures + 1;
+        if (failures == 20) std::fprintf(stderr, "cannot read the buttons: %s\n", pressed.error().message.c_str());
+        if (pressed && pressed.value().start_stop != ButtonPress::None) how = pressed.value().start_stop;
+      }
+      const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (control_.press(how, now)) {
+        state_ = control_.state();
+        tell();
+        if (state_ == ScanState::Finished) g_stop = true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+  }
+  void tell() {
+    std::ofstream(dir_ / ".state") << to_string(state_) << '\n';
+    std::error_code ec;
+    fs::rename(dir_ / ".state", dir_ / "state", ec);
+    std::printf("%s\n", to_string(state_));
+    std::fflush(stdout);
+  }
+  Device& dev_;
+  fs::path dir_;
+  ScanControl control_;
+  std::atomic<ScanState> state_{ScanState::Ready};
+  std::atomic<bool> end_{false};
+  std::thread thread_;
+};
+
 struct Written {
+  bool kept = true;        // false: only shown, see --buttons
   double coverage = 0;     // share of the frame with depth
   double distance_mm = 0;  // middle_distance
 };
@@ -209,9 +269,11 @@ class Writer {
   void save_raw_to(fs::path dir) { raw_dir_ = std::move(dir); }
 
   // Writes frame n. Frames may be written from several threads; they appear in
-  // the directory in order.
+  // the directory in order. A set that is not to be kept replaces the picture
+  // of what the scanner sees now.
   Written write(const FrameSet& s, int n) {
-    if (!raw_dir_.empty()) save_raw(s, n);
+    const int shown = s.keep ? -1 : shown_++;
+    if (s.keep && !raw_dir_.empty()) save_raw(s, n);
     const auto pair = calibration_pair(s);
     const cv::Mat &left = pair.first, &right = pair.second;
     const auto depth = depth_.depth(left, right);
@@ -222,10 +284,10 @@ class Writer {
       const cv::Mat rgb = depth->undistort_color(color_in_calibration_orientation(s.color));
       cv::resize(rgb, c, {kWidth / 2, kHeight / 2}, 0, 0, cv::INTER_AREA);
       cv::rotate(c, c, cv::ROTATE_180);
-      cv::imwrite(file("c_%05d.png", n).string(), c);
+      cv::imwrite((s.keep ? file("c_%05d.png", n) : file(".now_c_%05d.png", shown)).string(), c);
       // Markers in the same upright camera frame as the images (the 180
       // degree turn negates x and y).
-      if (markers_) {
+      if (markers_ && s.keep) {
         std::ofstream markers(file("m_%05d.txt", n));
         for (const auto& p : depth->markers_in_color(left, right))
           markers << -p.x << ' ' << -p.y << ' ' << p.z << '\n';
@@ -236,18 +298,24 @@ class Writer {
     depth_mm.convertTo(d16, CV_16U, 10.0);
     cv::resize(d16, d, {kWidth / 2, kHeight / 2}, 0, 0, cv::INTER_NEAREST);
     cv::rotate(d, d, cv::ROTATE_180);
-    const fs::path tmp = file(".d_tmp_%05d.png", n);
+    const fs::path tmp = s.keep ? file(".d_tmp_%05d.png", n) : file(".now_d_%05d.png", shown);
     cv::imwrite(tmp.string(), d);
     rest.get();
-    // The depth image completes the set, after those of all earlier frames.
+    const Written w{s.keep, static_cast<double>(cv::countNonZero(depth_mm)) / static_cast<double>(depth_mm.total()),
+                    middle_distance(depth_mm)};
     std::unique_lock<std::mutex> lock(mutex_);
+    if (!s.keep) {
+      fs::rename(file(".now_c_%05d.png", shown), dir_ / "now_c.png");
+      fs::rename(tmp, dir_ / "now_d.png");
+      return w;
+    }
+    // The depth image completes the set, after those of all earlier frames.
     turn_.wait(lock, [&] { return n_ == n || stopped_; });
     if (stopped_) return {};
     fs::rename(tmp, file("d_%05d.png", n));
     ++n_;
     turn_.notify_all();
-    return {static_cast<double>(cv::countNonZero(depth_mm)) / static_cast<double>(depth_mm.total()),
-            middle_distance(depth_mm)};
+    return w;
   }
 
   // After a failed write: later frames must not wait for it.
@@ -260,7 +328,11 @@ class Writer {
     std::lock_guard<std::mutex> lock(mutex_);
     return n_;
   }
-  void finish() { std::ofstream(dir_ / "done") << count() << '\n'; }
+  void finish() {
+    std::error_code ec;
+    for (const char* name : {"now_c.png", "now_d.png"}) fs::remove(dir_ / name, ec);
+    std::ofstream(dir_ / "done") << count() << '\n';
+  }
 
  private:
   fs::path file(const char* pattern, int n) const {
@@ -288,6 +360,7 @@ class Writer {
   AlignedDepth& depth_;
   bool markers_;
   int n_ = 0;
+  std::atomic<int> shown_{0};
 };
 
 // Writes the frame sets next() returns until it returns none. next() is not
@@ -309,7 +382,7 @@ void process(Writer& writer, const std::function<std::optional<FrameSet>()>& nex
           std::lock_guard<std::mutex> lock(next_mutex);
           set = next();
           if (!set) return;
-          n = taken++;
+          n = set->keep ? taken++ : 0;
         }
         const Written w = writer.write(*set, n);
         std::lock_guard<std::mutex> lock(done_mutex);
@@ -368,7 +441,8 @@ int replay(Writer& writer, AlignedDepth& depth, const std::string& dir) {
   return 0;
 }
 
-int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRange* range, int seconds) {
+int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRange* range, int seconds,
+         const fs::path& buttons_dir) {
   std::mutex m;
   std::condition_variable ready_cv;
   std::map<std::uint32_t, FrameSet> pending;
@@ -430,18 +504,23 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRa
   }
   const AutoExposure ae;
   std::atomic<std::uint32_t> exposure{settings.ir_exposure_us};
-  const auto start = std::chrono::steady_clock::now();
+  std::optional<ButtonWatch> buttons;
+  if (!buttons_dir.empty()) buttons.emplace(dev, buttons_dir);
+  std::optional<std::chrono::steady_clock::time_point> start;  // of the first frame that is kept
+  if (!buttons) start = std::chrono::steady_clock::now();
   const auto next_set = [&]() -> std::optional<FrameSet> {
     FrameSet set;
     {
       std::unique_lock<std::mutex> lock(m);
       do {
-        if (g_stop || (seconds > 0 && std::chrono::steady_clock::now() - start >= std::chrono::seconds(seconds)))
+        if (g_stop || (seconds > 0 && start && std::chrono::steady_clock::now() - *start >= std::chrono::seconds(seconds)))
           return std::nullopt;
       } while (!ready_cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return !ready.empty(); }));
       set = std::move(ready.front());
       ready.pop_front();
     }
+    set.keep = !buttons || buttons->scanning();
+    if (set.keep && !start) start = std::chrono::steady_clock::now();
     if (auto next = ae.update(ByteView(set.ir[0].data, set.ir[0].total()), ByteView(set.ir[1].data, set.ir[1].total()),
                               exposure)) {
       if (dev.set_exposure_us(0, *next) && dev.set_exposure_us(1, *next)) exposure = *next;
@@ -451,8 +530,10 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRa
   int written = 0;
   try {
     process(writer, next_set, [&](const Written& w) {
-      lamp.show(w.distance_mm);
-      if (++written % 20 == 0)
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
+      if (!w.kept && ms.count() / 400 % 2) lamp.off();  // blinks: nothing is kept now
+      else lamp.show(w.distance_mm);
+      if (w.kept && ++written % 20 == 0)
         std::printf("frames %d, depth %.0f%%, IR exposure %u us\n", written, w.coverage * 100, exposure.load());
     });
   } catch (const std::exception& e) {
@@ -473,7 +554,7 @@ int main(int argc, char** argv) {
   ScanSettings settings;
   const ScanRange* range = nullptr;
   std::optional<float> min_depth, max_depth;  // given on the command line
-  bool markers = true, measure_rows = true;
+  bool markers = true, measure_rows = true, buttons = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--calib" && i + 1 < argc) calib_path = argv[++i];
@@ -498,6 +579,7 @@ int main(int argc, char** argv) {
     }
     else if (a == "--exstar-lighting") settings = ScanSettings::exstar_v210();
     else if (a == "--no-markers") markers = false;
+    else if (a == "--buttons") buttons = true;
     else if (a == "--min-depth-mm" && i + 1 < argc) min_depth = std::strtof(argv[++i], nullptr);
     else if (a == "--max-depth-mm" && i + 1 < argc) max_depth = std::strtof(argv[++i], nullptr);
     else if (a == "--scale" && i + 1 < argc) params.scale = std::strtod(argv[++i], nullptr);
@@ -523,7 +605,7 @@ int main(int argc, char** argv) {
   }
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
-                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
+                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] [--buttons] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
                  "       depth: [--range close|normal|far] [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;
@@ -545,6 +627,7 @@ int main(int argc, char** argv) {
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
+  std::signal(SIGUSR1, [](int) { g_press = true; });
 
   std::unique_ptr<Device> dev;
   if (replay_dir.empty()) {
@@ -598,7 +681,7 @@ int main(int argc, char** argv) {
   }
   Writer writer(out, *depth, markers);
   if (!raw_dir.empty()) writer.save_raw_to(raw_dir);
-  const int rc = dev ? live(*dev, writer, settings, range, seconds) : replay(writer, *depth, replay_dir);
+  const int rc = dev ? live(*dev, writer, settings, range, seconds, buttons ? fs::path(out) : fs::path()) : replay(writer, *depth, replay_dir);
   writer.finish();
   std::printf("wrote %d frames to %s\n", writer.count(), out.c_str());
   return rc;

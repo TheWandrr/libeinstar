@@ -56,6 +56,7 @@ enum class SystemOpcode : std::uint8_t {
   ProductName = 0x01,      // NUL-terminated string at reply offset 9
   Serial = 0x04,           // 8 bytes at reply offset 9
   FirmwareVersion = 0x05,  // NUL-terminated string at reply offset 9
+  Status = 0x07,           // buttons and temperatures (see Device::read_buttons)
   Reboot = 0x08,           // never sent by this library
 };
 

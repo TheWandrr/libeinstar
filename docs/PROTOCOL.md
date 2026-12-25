@@ -125,6 +125,7 @@ Camera mask: camera 0 = 1, camera 1 = 2, camera 2 = 4 (the plugin computes
 | 0x01 | product name | NUL-terminated string at 9 | 100 | [der] |
 | 0x04 | serial | 8 bytes at 9 | 64 | [der] |
 | 0x05 | firmware version | NUL-terminated string at 9 | 64 | [der] |
+| 0x07 | status: buttons, temperatures | see [below](#property-names-to-device-calls-der) | 50 | [der, obs] |
 | 0x08 | **reboot** | | 10 | [der] |
 
 libeinstar refuses `0x58` (flash write) and system `0x08` (reboot).

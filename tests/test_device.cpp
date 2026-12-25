@@ -4,6 +4,7 @@
 #include <thread>
 
 #include "check.hpp"
+#include "einstar/control.hpp"
 #include "einstar/device.hpp"
 #include "fake_scanner.hpp"
 
@@ -185,6 +186,34 @@ TEST(device_distance_lamp) {
   const auto rx = o.scanner->received();
   CHECK(rx.back().group == 0x10 && rx.back().opcode == 0x62 && rx.back().wire_size == 16);
   CHECK(rx.back().payload == (std::vector<std::uint8_t>{2, 0}));
+}
+
+TEST(device_buttons_are_told_once) {
+  auto o = open_fake({}, [](FakeScanner& f) { f.buttons = {0, 3, 1}; });
+  if (!o.device) return;
+  const auto first = o.device->read_buttons();
+  CHECK(first.ok());
+  CHECK(first.value().minus == ButtonPress::None);
+  CHECK(first.value().start_stop == ButtonPress::Held);
+  CHECK(first.value().plus == ButtonPress::Short);
+  CHECK(o.scanner->received().back().wire_size == 50);
+  const auto second = o.device->read_buttons();
+  CHECK(second.ok() && second.value().start_stop == ButtonPress::None && second.value().plus == ButtonPress::None);
+}
+
+TEST(scan_control_start_pause_finish) {
+  using S = ScanState;
+  ScanControl c;
+  CHECK(c.state() == S::Ready);
+  CHECK(!c.press(ButtonPress::None, 0) && c.state() == S::Ready);
+  CHECK(c.press(ButtonPress::Short, 1) && c.state() == S::Scanning);
+  CHECK(!c.press(ButtonPress::Short, 1.3) && c.state() == S::Scanning);  // the finger shook
+  CHECK(c.press(ButtonPress::Double, 5) && c.state() == S::Paused);     // two at once are one
+  CHECK(c.press(ButtonPress::Short, 9) && c.state() == S::Scanning);
+  // A hold that is told as a press first: it pauses, then finishes, and stays so.
+  CHECK(c.press(ButtonPress::Short, 20) && c.state() == S::Paused);
+  CHECK(c.press(ButtonPress::Held, 20.4) && c.state() == S::Finished);
+  CHECK(!c.press(ButtonPress::Double, 21) && !c.press(ButtonPress::Short, 30) && c.state() == S::Finished);
 }
 
 TEST(device_reads_custom_info_across_pages) {
