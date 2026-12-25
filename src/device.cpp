@@ -632,6 +632,17 @@ Status Device::lights_off() {
   return Ok{};
 }
 
+DistanceLamp distance_lamp(double distance_mm, double near_mm, double far_mm) {
+  if (!(distance_mm > 0)) return DistanceLamp::Off;
+  if (distance_mm < near_mm) return DistanceLamp::Red;
+  return distance_mm <= far_mm ? DistanceLamp::Green : DistanceLamp::Blue;
+}
+
+Status Device::set_distance_lamp(DistanceLamp lamp) {
+  const std::uint8_t p[2] = {static_cast<std::uint8_t>(lamp), 0};
+  return set(Opcode::SetIndication, p);
+}
+
 Status Device::start_stream(FrameCallback cb, std::size_t frame_size) {
   if (!transport_) return Error{ErrorCode::NotOpen, "device not open"};
   if (streaming_.exchange(true)) return Error{ErrorCode::InvalidArgument, "already streaming"};

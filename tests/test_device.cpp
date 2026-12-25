@@ -168,6 +168,25 @@ TEST(device_lights_off_tries_every_light) {
   CHECK(o.scanner->received().size() == before + 5 + 2);
 }
 
+TEST(device_distance_lamp) {
+  CHECK(distance_lamp(0) == DistanceLamp::Off);
+  CHECK(distance_lamp(150) == DistanceLamp::Red);
+  CHECK(distance_lamp(400) == DistanceLamp::Green);
+  CHECK(distance_lamp(700) == DistanceLamp::Blue);
+  CHECK(distance_lamp(700, 400, 1000) == DistanceLamp::Green);
+
+  auto read_only = open_fake();
+  if (read_only.device) CHECK(!read_only.device->set_distance_lamp(DistanceLamp::Green).ok());
+  OpenOptions rw;
+  rw.allow_writes = true;
+  auto o = open_fake(rw);
+  if (!o.device) return;
+  CHECK(o.device->set_distance_lamp(DistanceLamp::Blue).ok());
+  const auto rx = o.scanner->received();
+  CHECK(rx.back().group == 0x10 && rx.back().opcode == 0x62 && rx.back().wire_size == 16);
+  CHECK(rx.back().payload == (std::vector<std::uint8_t>{2, 0}));
+}
+
 TEST(device_reads_custom_info_across_pages) {
   auto o = open_fake({}, [](FakeScanner& f) {
     for (int p = 0; p < 2; ++p) {

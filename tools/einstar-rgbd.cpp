@@ -28,6 +28,9 @@
 // unless --calib is given, keeps the IR exposure steady with AutoExposure and
 // runs until Ctrl-C or --seconds. --save-raw DIR also keeps the camera images
 // behind each frame (4 MB each), to make the depth again later with --replay.
+// The lamp on the back of the scanner shows the distance to what is in the
+// middle of the view: blue = move closer, green = good, red = move away
+// (distance_lamp), off = no depth there.
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -129,6 +132,44 @@ class AlignedDepth {
   std::shared_ptr<const StereoDepth> depth_;
 };
 
+// Median distance in the middle half of the view, 0 with too little depth.
+double middle_distance(const cv::Mat& depth_mm) {
+  const cv::Mat middle = depth_mm(cv::Rect(depth_mm.cols / 4, depth_mm.rows / 4, depth_mm.cols / 2, depth_mm.rows / 2));
+  std::vector<float> z;
+  for (int y = 0; y < middle.rows; y += 4)
+    for (int x = 0; x < middle.cols; x += 4)
+      if (const float d = middle.at<float>(y, x); d > 0) z.push_back(d);
+  if (z.size() * 20 < middle.total() / 16) return 0;  // under 5 %
+  std::nth_element(z.begin(), z.begin() + static_cast<long>(z.size() / 2), z.end());
+  return z[z.size() / 2];
+}
+
+// Shows the scan distance on the scanner; gives up if the scanner refuses.
+class Lamp {
+ public:
+  explicit Lamp(Device& dev) : dev_(dev) {}
+  void show(double distance_mm) { set(distance_lamp(distance_mm)); }
+  void off() { set(DistanceLamp::Off); }
+
+ private:
+  void set(DistanceLamp lamp) {
+    if (failed_ || lamp == shown_) return;
+    if (auto st = dev_.set_distance_lamp(lamp); !st) {
+      std::fprintf(stderr, "distance lamp not available: %s\n", st.error().message.c_str());
+      failed_ = true;
+    }
+    shown_ = lamp;
+  }
+  Device& dev_;
+  std::optional<DistanceLamp> shown_;
+  bool failed_ = false;
+};
+
+struct Written {
+  double coverage = 0;     // share of the frame with depth
+  double distance_mm = 0;  // middle_distance
+};
+
 class Writer {
  public:
   Writer(fs::path dir, AlignedDepth& depth, bool markers)
@@ -146,9 +187,9 @@ class Writer {
   // Also keep the camera images of every frame, in the format of --replay.
   void save_raw_to(fs::path dir) { raw_dir_ = std::move(dir); }
 
-  // Writes frame n and returns its share with depth. Frames may be written
-  // from several threads; they appear in the directory in order.
-  double write(const FrameSet& s, int n) {
+  // Writes frame n. Frames may be written from several threads; they appear in
+  // the directory in order.
+  Written write(const FrameSet& s, int n) {
     if (!raw_dir_.empty()) save_raw(s, n);
     const auto pair = calibration_pair(s);
     const cv::Mat &left = pair.first, &right = pair.second;
@@ -180,11 +221,12 @@ class Writer {
     // The depth image completes the set, after those of all earlier frames.
     std::unique_lock<std::mutex> lock(mutex_);
     turn_.wait(lock, [&] { return n_ == n || stopped_; });
-    if (stopped_) return 0;
+    if (stopped_) return {};
     fs::rename(tmp, file("d_%05d.png", n));
     ++n_;
     turn_.notify_all();
-    return static_cast<double>(cv::countNonZero(depth_mm)) / static_cast<double>(depth_mm.total());
+    return {static_cast<double>(cv::countNonZero(depth_mm)) / static_cast<double>(depth_mm.total()),
+            middle_distance(depth_mm)};
   }
 
   // After a failed write: later frames must not wait for it.
@@ -231,7 +273,7 @@ class Writer {
 // called concurrently, but from several threads. done(coverage), if given, is
 // called after each frame in the same way.
 void process(Writer& writer, const std::function<std::optional<FrameSet>()>& next,
-             const std::function<void(double)>& done = {}) {
+             const std::function<void(const Written&)>& done = {}) {
   // Two at a time: while one is matched on the GPU, the CPU prepares the next.
   constexpr int kWorkers = 2;
   std::mutex next_mutex, done_mutex;
@@ -248,9 +290,9 @@ void process(Writer& writer, const std::function<std::optional<FrameSet>()>& nex
           if (!set) return;
           n = taken++;
         }
-        const double coverage = writer.write(*set, n);
+        const Written w = writer.write(*set, n);
         std::lock_guard<std::mutex> lock(done_mutex);
-        if (done && !failed) done(coverage);
+        if (done && !failed) done(w);
       }
     } catch (...) {
       failed = true;
@@ -347,10 +389,12 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, int seconds)
     std::fprintf(stderr, "stream failed: %s\n", s.error().message.c_str());
     return 1;
   }
+  Lamp lamp(dev);
   const auto stop = [&] {
     if (auto st = dev.stop_scanning(); !st)
       std::fprintf(stderr, "stop scanning failed: %s\n", st.error().message.c_str());
     if (auto st = dev.lights_off(); !st) std::fprintf(stderr, "lights off failed: %s\n", st.error().message.c_str());
+    lamp.off();
     dev.stop_stream();
   };
   if (auto st = dev.apply(settings); !st) {
@@ -385,9 +429,10 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, int seconds)
   };
   int written = 0;
   try {
-    process(writer, next_set, [&](double coverage) {
+    process(writer, next_set, [&](const Written& w) {
+      lamp.show(w.distance_mm);
       if (++written % 20 == 0)
-        std::printf("frames %d, depth %.0f%%, IR exposure %u us\n", written, coverage * 100, exposure.load());
+        std::printf("frames %d, depth %.0f%%, IR exposure %u us\n", written, w.coverage * 100, exposure.load());
     });
   } catch (const std::exception& e) {
     std::fprintf(stderr, "scan failed: %s\n", e.what());

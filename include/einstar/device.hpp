@@ -63,6 +63,14 @@ struct ScanSettings {
   }
 };
 
+// Colours of the distance lamp on the back of the scanner (seen on a
+// scanner). SHINING's guide: blue = too far, green = suitable, red = too close.
+enum class DistanceLamp : std::uint8_t { Red = 0, Green = 1, Blue = 2, Off = 3 };
+// Lamp for a scan distance in mm; Off without one (0 or less). Suitable is
+// 200-500 mm unless given: SHINING gives 400 mm as the best distance, and
+// depth noise grows with the square of the distance.
+DistanceLamp distance_lamp(double distance_mm, double near_mm = 200, double far_mm = 500);
+
 struct OpenOptions {
   bool allow_writes = false;
   bool mask_commands = false;  // XOR obfuscation; whether firmware expects it is unverified
@@ -132,6 +140,8 @@ class Device {
   // strobe routes and laser back to 0.
   Status apply(const ScanSettings& settings);
   Status lights_off();
+  // Stays as set until the next call; the scanner doesn't change it itself.
+  Status set_distance_lamp(DistanceLamp lamp);
 
   using FrameCallback = std::function<void(Frame&&)>;
   Status start_stream(FrameCallback cb, std::size_t frame_size = 1280 * 1024);

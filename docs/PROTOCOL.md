@@ -110,7 +110,7 @@ retries, up to 5 times.
 | 0x51 | sensor count | u8 at 9 (log: 3) | 16 | [der] |
 | 0x57 / 0x58 | flash page read / **write** | via bulk, see below | | [der] |
 | 0x5d | colour mode | sel | 16 | [der] |
-| 0x62 | distance/state indication | 2 bytes | 16 | [der] |
+| 0x62 | **set distance lamp** | 2 bytes: colour (0 red, 1 green, 2 blue, 3 off), then 0 (effect unknown) | 16 | [der, obs] |
 | 0x67 / 0x68 | get / set laser/LED brightness | u8, clamped to 100 | 50 | [der] |
 | 0x6f / 0x70 | get / set strobe brightness | `route, u16` (len 3) | 50 | [der] |
 | 0x7b | heartbeat / button state | | 10 | [der] |
