@@ -361,30 +361,67 @@ cv::Mat StereoDepth::depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_ri
   const double fb = f_ * baseline_mm_;
   const auto& R = R_rect_to_color_;
   const auto& T = T_rect_to_color_;
-  // Each disparity pixel covers ~fx/f_ colour pixels; splat a small square so
-  // the full-resolution depth map has no holes.
-  const int footprint = std::max(1, static_cast<int>(std::ceil(fx / f_)));
-  const int s0 = -(footprint - 1) / 2, s1 = footprint / 2;
-  for (int v = 0; v < disp.rows; ++v) {
-    const float* dr = disp.ptr<float>(v);
-    for (int u = 0; u < disp.cols; ++u) {
-      const float d = dr[u] - static_cast<float>(disp_offset_);
-      if (!(d > 0)) continue;
-      const double Z = fb / d;
-      const cv::Vec3d p((u - cx_) * Z / f_, (v - cy_) * Z / f_, Z);
-      const cv::Vec3d q = R * p + T;
-      if (q[2] < params_.min_depth_mm || q[2] > params_.max_depth_mm) continue;
-      const int cu = static_cast<int>(std::lround(fx * q[0] / q[2] + ccx));
-      const int cv_ = static_cast<int>(std::lround(fy * q[1] / q[2] + ccy));
-      for (int dv = s0; dv <= s1; ++dv)
-        for (int du = s0; du <= s1; ++du) {
-          const int x = cu + du, y = cv_ + dv;
-          if (x < 0 || y < 0 || x >= size_.width || y >= size_.height) continue;
-          float& dst = depth.at<float>(y, x);
-          if (dst == 0 || q[2] < dst) dst = static_cast<float>(q[2]);
-        }
+  // Every match in the colour image: position and inverse depth, which is
+  // linear in the position on a plane.
+  cv::Mat seen(disp.size(), CV_32FC3, cv::Scalar(0, 0, 0));
+  cv::parallel_for_({0, disp.rows}, [&](const cv::Range& range) {
+    for (int v = range.start; v < range.end; ++v)
+      for (int u = 0; u < disp.cols; ++u) {
+        const float d = disp.at<float>(v, u) - static_cast<float>(disp_offset_);
+        if (!(d > 0)) continue;
+        const double Z = fb / d;
+        const cv::Vec3d q = R * cv::Vec3d((u - cx_) * Z / f_, (v - cy_) * Z / f_, Z) + T;
+        if (q[2] < params_.min_depth_mm || q[2] > params_.max_depth_mm) continue;
+        seen.at<cv::Vec3f>(v, u) = cv::Vec3d(fx * q[0] / q[2] + ccx, fy * q[1] / q[2] + ccy, 1 / q[2]);
+      }
+  });
+  // Each covers ~fx/f_ colour pixels. Give the pixels around it the depth of
+  // the surface there, not at the match, which on a tilted surface differs by
+  // more than the matching's error, and average the matches that cover a
+  // pixel, by closeness. The nearest surface wins.
+  const float reach = std::max(1.f, static_cast<float>(fx / f_));
+  cv::Mat sum(size_, CV_32FC2, cv::Scalar(0, 0));  // of weight * inverse depth, and of weights
+  const auto splat = [&](auto&& at_pixel) {
+    for (int v = 0; v < seen.rows; ++v)
+      for (int u = 0; u < seen.cols; ++u) {
+        const cv::Vec3f& p = seen.at<cv::Vec3f>(v, u);
+        if (p[2] == 0) continue;
+        // The surface's slope from the neighbours on it, else none.
+        const auto step = [&](int dv, int du) {
+          const int va = v - dv, ua = u - du, vb = v + dv, ub = u + du;
+          if (va < 0 || ua < 0 || vb >= seen.rows || ub >= seen.cols) return cv::Vec3f();
+          const cv::Vec3f &a = seen.at<cv::Vec3f>(va, ua), &b = seen.at<cv::Vec3f>(vb, ub);
+          const bool same = a[2] > 0 && b[2] > 0 && std::abs(a[2] + b[2] - 2 * p[2]) < 0.01f * p[2];
+          return same ? b - a : cv::Vec3f();
+        };
+        const cv::Vec3f a = step(0, 1), b = step(1, 0);
+        const float det = a[0] * b[1] - a[1] * b[0];
+        const float gx = det != 0 ? (a[2] * b[1] - b[2] * a[1]) / det : 0;
+        const float gy = det != 0 ? (b[2] * a[0] - a[2] * b[0]) / det : 0;
+        const int x0 = std::max(0, static_cast<int>(std::ceil(p[0] - reach)));
+        const int y0 = std::max(0, static_cast<int>(std::ceil(p[1] - reach)));
+        const int x1 = std::min(size_.width - 1, static_cast<int>(std::floor(p[0] + reach)));
+        const int y1 = std::min(size_.height - 1, static_cast<int>(std::floor(p[1] + reach)));
+        for (int y = y0; y <= y1; ++y)
+          for (int x = x0; x <= x1; ++x) {
+            const float weight = (1 - std::abs(x - p[0]) / reach) * (1 - std::abs(y - p[1]) / reach);
+            at_pixel(y, x, p[2] + gx * (x - p[0]) + gy * (y - p[1]), weight);
+          }
+      }
+  };
+  splat([&](int y, int x, float inverse, float) {
+    float& nearest = depth.at<float>(y, x);
+    nearest = std::max(nearest, inverse);
+  });
+  splat([&](int y, int x, float inverse, float weight) {
+    if (inverse > 0.995f * depth.at<float>(y, x)) sum.at<cv::Vec2f>(y, x) += cv::Vec2f(weight * inverse, weight);
+  });
+  // Weights add up to about 1 inside a surface and fall to 0.5 at its edge.
+  for (int y = 0; y < depth.rows; ++y)
+    for (int x = 0; x < depth.cols; ++x) {
+      const cv::Vec2f& s = sum.at<cv::Vec2f>(y, x);
+      depth.at<float>(y, x) = s[1] > 0.5f ? s[1] / s[0] : 0;
     }
-  }
   return depth;
 }
 

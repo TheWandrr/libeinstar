@@ -294,6 +294,29 @@ int main() {
     }
   }
 
+  // Seen from a colour camera elsewhere, the depth of a slanted plane is the
+  // surface's at each pixel, not that of the match next to it.
+  {
+    const double slope = 0.6, side = 40;  // mm
+    CameraModel apart = m;
+    apart.cameras[kColorCamera] = ideal_camera(-side);
+    const cv::Mat d = StereoDepth(apart, {W, H}).depth_in_color(render_slanted(texture, 0, z, slope, texel),
+                                                                render_slanted(texture, -baseline, z, slope, texel));
+    double sum = 0, rough = 0;
+    int n = 0;
+    for (int v = H / 4; v < 3 * H / 4; ++v)
+      for (int u = W / 2; u < 3 * W / 4; ++u) {
+        const float a = d.at<float>(v, u), b = d.at<float>(v, u + 1);
+        if (a <= 0 || b <= 0) continue;
+        const auto expected = [&](int c) { return (z + slope * side) / (1 - slope * (c - CX) / F); };
+        sum += a - expected(u);
+        rough += std::abs((b - a) - (expected(u + 1) - expected(u)));
+        ++n;
+      }
+    std::printf("slanted plane from the side: bias %.3f mm, pixel-to-pixel error %.3f mm\n", sum / n, rough / n);
+    if (std::abs(sum / n) > 0.1 || rough / n > 0.15) { std::printf("FAIL depth from the side\n"); ++failures; }
+  }
+
   // A plane slanted ~50 deg looks much wider in the right view than in the
   // left; the stretched matching pass recovers most of what plain matching
   // misses.
