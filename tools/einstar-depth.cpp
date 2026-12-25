@@ -2,7 +2,8 @@
 //
 //   einstar-depth CALIB FRAME_DIR FRAME_ID [OUT_PREFIX]
 //                 [--scale S] [--block B] [--uniqueness U] [--speckle-window W]
-//                 [--min-depth MM] [--max-depth MM] [--single-pass] [--refine] [--backend auto|cpu|metal|cuda-sgbm|cuda]
+//                 [--min-depth MM] [--max-depth MM] [--single-pass] [--refine] [--natural-colours]
+//                 [--backend auto|cpu|metal|cuda-sgbm|cuda]
 //
 // Reads frame_<id>_cam{0,1,2}.pgm (einstar-probe --out), prints depth
 // coverage and range, and writes OUT_PREFIX_depth.png (colour-mapped),
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "einstar/calibration.hpp"
+#include "einstar/color.hpp"
 #include "einstar/depth.hpp"
 
 using namespace einstar;
@@ -25,6 +27,7 @@ using namespace einstar;
 int main(int argc, char** argv) {
   std::vector<std::string> pos;
   DepthParams params;
+  bool natural_colours = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--scale" && i + 1 < argc) params.scale = std::atof(argv[++i]);
@@ -43,6 +46,7 @@ int main(int argc, char** argv) {
     }
     else if (a == "--single-pass") params.stretches = {1.0};
     else if (a == "--refine") params.refine = true;
+    else if (a == "--natural-colours") natural_colours = true;
     else if (a == "--backend" && i + 1 < argc) {
       const auto b = parse_match_backend(argv[++i]);
       if (!b) {
@@ -125,7 +129,9 @@ int main(int argc, char** argv) {
     cv::applyColorMap(d8, colored, cv::COLORMAP_TURBO);
     colored.setTo(cv::Scalar(0, 0, 0), depth == 0);
     cv::imwrite(pos[3] + "_depth.png", colored);
-    cv::imwrite(pos[3] + "_color.png", sd.undistort_color(color_in_calibration_orientation(img[2])));
+    cv::Mat color = sd.undistort_color(color_in_calibration_orientation(img[2]));
+    if (natural_colours) color = load_color_correction(pos[0]).value_or(ColorCorrection{}).apply(color);
+    cv::imwrite(pos[3] + "_color.png", color);
     // Rectified pair side by side with horizontal guide lines: matching
     // speckles must lie on the same row.
     cv::Mat lr, rr, pair;

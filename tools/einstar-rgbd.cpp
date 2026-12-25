@@ -24,7 +24,9 @@
 //
 // Each frame set becomes OUT_DIR/c_NNNNN.png (colour, BGR) and
 // OUT_DIR/d_NNNNN.png (depth, uint16 in 0.1 mm, 0 = none), both at half
-// resolution (640x512) in the undistorted colour camera, upright.
+// resolution (640x512) in the undistorted colour camera, upright. Colours are
+// as the sensor measures them, or with --natural-colours corrected (sRGB) by what
+// load_color_correction finds with --calib, else by the usual white balance.
 // OUT_DIR/m_NNNNN.txt lists retro-reflective markers, one "x y z" (mm) per
 // line in the same upright camera frame (not with --no-markers). OUT_DIR/intrinsics.txt holds "fx fy cx cy width height" for those images
 // and is written first; OUT_DIR/done is written last. Live frames appear
@@ -70,6 +72,7 @@
 #include <vector>
 
 #include "einstar/calibration.hpp"
+#include "einstar/color.hpp"
 #include "einstar/control.hpp"
 #include "einstar/depth.hpp"
 #include "einstar/device.hpp"
@@ -253,8 +256,8 @@ struct Written {
 
 class Writer {
  public:
-  Writer(fs::path dir, AlignedDepth& depth, bool markers)
-      : dir_(std::move(dir)), depth_(depth), markers_(markers) {
+  Writer(fs::path dir, AlignedDepth& depth, const std::optional<ColorCorrection>& colors, bool markers)
+      : dir_(std::move(dir)), depth_(depth), colors_(colors), markers_(markers) {
     // Output is upright: the calibration frame is upside down relative to
     // the scanner's natural orientation, so the principal point mirrors.
     const cv::Mat K = depth.depth()->color_K();
@@ -280,9 +283,10 @@ class Writer {
     // The colour image and the markers don't depend on the matching, which
     // takes the longest: do them meanwhile.
     auto rest = std::async(std::launch::async, [&] {
-      cv::Mat c;
-      const cv::Mat rgb = depth->undistort_color(color_in_calibration_orientation(s.color));
+      cv::Mat c, rgb = depth->undistort_color(color_in_calibration_orientation(s.color));
+      if (colors_) rgb.convertTo(rgb, CV_32F);  // dark things are only a few steps of the camera apart
       cv::resize(rgb, c, {kWidth / 2, kHeight / 2}, 0, 0, cv::INTER_AREA);
+      if (colors_) c = colors_->apply(c);
       cv::rotate(c, c, cv::ROTATE_180);
       cv::imwrite((s.keep ? file("c_%05d.png", n) : file(".now_c_%05d.png", shown)).string(), c);
       // Markers in the same upright camera frame as the images (the 180
@@ -358,6 +362,7 @@ class Writer {
   fs::path dir_, raw_dir_;
   std::atomic<bool> raw_failed_{false};
   AlignedDepth& depth_;
+  std::optional<ColorCorrection> colors_;
   bool markers_;
   int n_ = 0;
   std::atomic<int> shown_{0};
@@ -555,6 +560,7 @@ int main(int argc, char** argv) {
   const ScanRange* range = nullptr;
   std::optional<float> min_depth, max_depth;  // given on the command line
   bool markers = true, measure_rows = true, buttons = false;
+  bool natural_colours = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--calib" && i + 1 < argc) calib_path = argv[++i];
@@ -579,6 +585,7 @@ int main(int argc, char** argv) {
     }
     else if (a == "--exstar-lighting") settings = ScanSettings::exstar_v210();
     else if (a == "--no-markers") markers = false;
+    else if (a == "--natural-colours") natural_colours = true;
     else if (a == "--buttons") buttons = true;
     else if (a == "--min-depth-mm" && i + 1 < argc) min_depth = std::strtof(argv[++i], nullptr);
     else if (a == "--max-depth-mm" && i + 1 < argc) max_depth = std::strtof(argv[++i], nullptr);
@@ -605,7 +612,7 @@ int main(int argc, char** argv) {
   }
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
-                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] [--buttons] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
+                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] [--natural-colours] [--buttons] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
                  "       depth: [--range close|normal|far] [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;
@@ -679,7 +686,15 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "depth: %s\n", e.what());
     return 2;
   }
-  Writer writer(out, *depth, markers);
+  std::optional<ColorCorrection> colors;
+  if (natural_colours) {
+    colors = load_color_correction(calib_path);
+    if (!colors) {
+      std::printf("colours: usual white balance (einstar-calibrate --white measures this scanner's)\n");
+      colors.emplace();
+    }
+  }
+  Writer writer(out, *depth, colors, markers);
   if (!raw_dir.empty()) writer.save_raw_to(raw_dir);
   const int rc = dev ? live(*dev, writer, settings, range, seconds, buttons ? fs::path(out) : fs::path()) : replay(writer, *depth, replay_dir);
   writer.finish();

@@ -218,6 +218,16 @@ regions (white balance, colour correction, activation) are **[?]**.
 | `LeftCCF.txt`, `RightCCF.txt` | 520 B | IR cameras, 65 LE float64, each value offset by a small fixed integer (obfuscation) |
 | `wbdata*.txt`, `ParaCCM_*.txt`, `ParaDark_*.txt`, `activeBox.dat` | small | white balance, colour correction, dark level, working volume |
 
+`ParaCCM_0.txt` is 15 LE float32 [der]: a 3x3 matrix by columns (camera RGB →
+RGB; each row of it adds up to 1, so white stays white), an offset for R, G, B
+and the white balance gains for R, G, B (about 1.8, 1, 1.6 with the scanner's
+light). `ParaDark_0.txt` is the dark level for R, G, B, as a share of full
+scale (about 0.046, as measured in black parts of images). `wbdata.txt` is 9 LE
+float64, a diagonal matrix with similar gains. Files with `noled` in their name
+are for the light of the room. `load_color_correction` applies dark level,
+gains, matrix and offset in this order, then sRGB brightness; that order is
+[inf], and makes white things white and known prints look right.
+
 CCF layout (from `TexCCF`): `fx fy 0 0 cx cy 0 0 d5 0 k1 k2 p1 p2 k3 0 0 0 0 0 Tx Ty Tz R(9)`.
 
 ### EXStar project camera model (`*.data_cm`, 692 bytes) [der]
