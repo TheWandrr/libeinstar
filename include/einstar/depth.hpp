@@ -145,6 +145,12 @@ class StereoDepth {
   // belongs to the scanner, so the median over a few images serves a scan.
   std::optional<double> measure_row_offset(const cv::Mat& ir_left, const cv::Mat& ir_right) const;
 
+  // Distance in mm of a surface that is nearer than params.min_depth_mm, where
+  // depth_in_color finds nothing: from patches of the left image found in the
+  // right one down to least_mm. nullopt without enough that agree. For a
+  // moment without depth, to tell the user why; it is not made to be exact.
+  std::optional<double> near_distance(const cv::Mat& ir_left, const cv::Mat& ir_right, double least_mm = 90) const;
+
   // Rectified, scaled IR pair; inputs must already be ordered left, right.
   void rectify(const cv::Mat& left, const cv::Mat& right, cv::Mat& left_rect, cv::Mat& right_rect) const;
   // CV_32F, scaled pixels; invalid pixels are -infinity.

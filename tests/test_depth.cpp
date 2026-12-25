@@ -277,6 +277,17 @@ int main() {
   if (coverage < 0.8) { std::printf("FAIL coverage\n"); ++failures; }
   if (std::abs(median - z) > 1.0) { std::printf("FAIL depth\n"); ++failures; }
 
+  // Nearer than the depth range: no depth, but told how near.
+  {
+    DepthParams far;
+    far.min_depth_mm = 400;
+    const auto near = StereoDepth(m, {W, H}, far).near_distance(left, right);
+    std::printf("nearer than the range: %.1f mm (expected %.1f)\n", near.value_or(0), z);
+    if (!near || std::abs(*near - z) > 3) { std::printf("FAIL near distance\n"); ++failures; }
+    far.min_depth_mm = 250;
+    if (StereoDepth(m, {W, H}, far).near_distance(left, right)) { std::printf("FAIL near distance inside the range\n"); ++failures; }
+  }
+
   // Refinement: closer than matching alone on a slanted plane, with nearly all
   // of its depth, and nothing kept where the images do not match.
   {

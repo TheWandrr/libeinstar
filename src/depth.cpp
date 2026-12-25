@@ -325,6 +325,56 @@ std::optional<double> StereoDepth::measure_row_offset(const cv::Mat& ir_left, co
   return params_.row_offset_px + median / params_.scale;
 }
 
+std::optional<double> StereoDepth::near_distance(const cv::Mat& ir_left, const cv::Mat& ir_right, double least_mm) const {
+  constexpr int kHalf = 10, kStep = 24;  // patches of 21 x 21 scaled pixels, on a grid
+  constexpr double kMinContrast = 6, kMinScore = 0.8;
+  constexpr double kStretches[] = {1.0, 0.8, 0.64};  // of the right image, for slanted surfaces
+  constexpr std::size_t kMinPatches = 12;
+  if (least_mm >= params_.min_depth_mm) return std::nullopt;
+  cv::Mat l, r;
+  rectify(left_ == kIrLeftCamera ? ir_left : ir_right, left_ == kIrLeftCamera ? ir_right : ir_left, l, r);
+  const double d0 = f_ * baseline_mm_ / params_.min_depth_mm + disp_offset_, d1 = f_ * baseline_mm_ / least_mm + disp_offset_;
+  std::vector<cv::Mat> stretched;
+  for (const double k : kStretches)
+    cv::resize(r, stretched.emplace_back(), {static_cast<int>(std::lround(r.cols * k)), r.rows}, 0, 0, cv::INTER_AREA);
+  std::vector<cv::Point> at;
+  for (int v = kHalf + 1; v < l.rows - kHalf - 1; v += kStep)
+    for (int u = kHalf; u < l.cols - kHalf; u += kStep)
+      if (mask_l_.at<std::uint8_t>(v, u)) at.emplace_back(u, v);
+  std::vector<double> z(at.size(), 0);
+  cv::parallel_for_({0, static_cast<int>(at.size())}, [&](const cv::Range& range) {
+    for (int i = range.start; i < range.end; ++i) {
+      const auto [u, v] = at[static_cast<std::size_t>(i)];
+      const cv::Mat patch = l(cv::Rect(u - kHalf, v - kHalf, 2 * kHalf + 1, 2 * kHalf + 1));
+      cv::Scalar mean, dev;
+      cv::meanStdDev(patch, mean, dev);
+      if (dev[0] < kMinContrast) continue;
+      double found = kMinScore;
+      for (std::size_t s = 0; s < stretched.size(); ++s) {
+        const double k = kStretches[s];
+        const int u0 = std::max(0, static_cast<int>(k * (u - d1)) - kHalf);
+        const int u1 = std::min(stretched[s].cols, static_cast<int>(k * (u - d0)) + kHalf + 1);
+        if (u1 - u0 < 2 * kHalf + 1) continue;
+        cv::Mat score;
+        cv::matchTemplate(stretched[s](cv::Rect(u0, v - kHalf - 1, u1 - u0, 2 * kHalf + 3)), patch, score, cv::TM_CCOEFF_NORMED);
+        double best = 0;
+        cv::Point p;
+        cv::minMaxLoc(score, nullptr, &best, nullptr, &p);
+        if (best <= found) continue;
+        found = best;
+        z[static_cast<std::size_t>(i)] = f_ * baseline_mm_ / (u - (u0 + p.x + kHalf) / k - disp_offset_);
+      }
+    }
+  });
+  z.erase(std::remove_if(z.begin(), z.end(), [&](double x) { return !(x > 0); }), z.end());
+  if (z.size() < kMinPatches) return std::nullopt;
+  std::sort(z.begin(), z.end());
+  // Chance finds lie anywhere, those on a surface close together.
+  const double middle = z[z.size() / 2];
+  const auto near = std::count_if(z.begin(), z.end(), [&](double x) { return std::abs(x - middle) < 0.15 * middle; });
+  return static_cast<std::size_t>(near) >= std::max(kMinPatches, z.size() / 2) ? std::optional(middle) : std::nullopt;
+}
+
 cv::Mat StereoDepth::disparity(const cv::Mat& lr, const cv::Mat& rr) const {
   // Speckle brightness varies a lot across a frame (bright near faces, dim
   // far ones); equalising local contrast lets one cost scale fit both.
