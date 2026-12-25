@@ -94,6 +94,12 @@ struct DepthParams {
   // stretch costs one more matching pass (65 -> 131 ms per frame at scale
   // 0.5 on Apple M-series).
   std::vector<double> stretches = {1.0, 0.6};
+  // Fit every match to sub-pixel precision on the full-resolution images, and
+  // drop those that do not fit there (block matching is only good to about half
+  // a pixel). On recorded handheld frames it cut the noise on flat surfaces to
+  // a third or less for a sixth of the depth, mostly wrong or on black surfaces.
+  // It takes time, most of all on the CPU.
+  bool refine = false;
   // How many rows the right rectified image lies below the left one, in native
   // rectified pixels, where the calibration no longer fits the cameras.
   // Matching searches along rows, so it needs this below ~1 px: one scanner's
@@ -159,6 +165,7 @@ class StereoDepth {
   double f_ = 0, cx_ = 0, cy_ = 0, baseline_mm_ = 0, disp_offset_ = 0;  // scaled rectified intrinsics
   int min_disp_ = 0, num_disp_ = 16;
   cv::Mat map_l1_, map_l2_, map_r1_, map_r2_, map_c1_, map_c2_;
+  cv::Mat full_l1_, full_l2_, full_r1_, full_r2_;  // full-resolution rectification, for DepthParams::refine
   cv::Mat mask_l_, mask_r_;
   cv::Mat color_K_;
   cv::Mat K_l_, D_l_, R1_, P1_, K_r_, D_r_, R2_, P2_;  // full-resolution rectification, for marker points

@@ -1,0 +1,130 @@
+// The refinement of one match (internal), shared by the CPU and GPU code.
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#ifdef __CUDACC__
+#define EINSTAR_HOST_DEVICE __host__ __device__
+#else
+#define EINSTAR_HOST_DEVICE
+#endif
+
+namespace einstar::detail {
+
+struct RefineConfig {
+  int half = 6;             // window of 2 * half + 1 pixels, sampled every 2nd pixel; 8 has less noise but blurs detail
+  double native = 2;        // pixels of the full images per pixel of the disparity image
+  double min_score = 0.8;   // correlation a refined match must reach
+  double max_shift = 2;     // full pixels it may move from the start
+  double min_variance = 4;  // grey levels squared; less is too dark or plain to fit
+};
+
+template <class T>
+struct ImageView {
+  const T* data;
+  int step;  // elements per row
+  int cols, rows;
+  EINSTAR_HOST_DEVICE const T* row(int v) const { return data + static_cast<std::ptrdiff_t>(v) * step; }
+};
+
+// Disparity change per pixel a surface can have: -2 is 3x wider in the right view.
+EINSTAR_HOST_DEVICE inline bool slope_in_range(double slope) { return slope > -2 && slope < 0.8; }
+
+// Refined disparity of the match at (u, v) of disp, in disp's pixels. Returns
+// false if the match does not fit.
+//
+// Finds by least squares the shift d + di * i + dj * j that makes the right
+// window look like the left one at offsets (i, j), whatever the two windows'
+// brightness and contrast.
+EINSTAR_HOST_DEVICE inline bool refine_match(const ImageView<std::uint8_t>& left, const ImageView<std::uint8_t>& right,
+                                             const ImageView<float>& disp, const RefineConfig& config, int u, int v,
+                                             float& refined) {
+  constexpr int kStep = 2;   // speckle dots are 3-4 px wide: every 2nd pixel holds about all there is
+  constexpr int kSlope = 4;  // disparity pixels to each side for the first slope
+  constexpr int kMaxIterations = 6;
+  constexpr double kDone = 0.01;  // px
+
+  const float start = disp.row(v)[u];
+  const int x = static_cast<int>(u * config.native + 0.5), y = static_cast<int>(v * config.native + 0.5);
+  const int reach = config.half / kStep * kStep, side = config.half / kStep * 2 + 1, n = side * side;
+  if (!(start > -1e6f) || y < reach || y >= left.rows - reach || y >= right.rows - reach || x < reach + 1 ||
+      x >= left.cols - reach - 1)
+    return false;
+
+  // The left window: its sums, and those of its gradient g and l * g times (1, i, j).
+  double sum = 0, square = 0, g0 = 0, gi = 0, gj = 0, l0 = 0, li = 0, lj = 0;
+  double h00 = 0, h01 = 0, h02 = 0, h11 = 0, h12 = 0, h22 = 0;  // normal equations
+  for (int j = -reach; j <= reach; j += kStep) {
+    const std::uint8_t* row = left.row(y + j) + x;
+    for (int i = -reach; i <= reach; i += kStep) {
+      const double l = row[i], g = 0.5 * (row[i + 1] - row[i - 1]), lg = l * g, gg = g * g;
+      sum += l, square += l * l;
+      g0 += g, gi += g * i, gj += g * j;
+      l0 += lg, li += lg * i, lj += lg * j;
+      h00 += gg, h01 += gg * i, h02 += gg * j, h11 += gg * i * i, h12 += gg * i * j, h22 += gg * j * j;
+    }
+  }
+  const double mean = sum / n, variance = square / n - mean * mean;
+  if (variance < config.min_variance) return false;
+  const double c00 = h11 * h22 - h12 * h12, c01 = h02 * h12 - h01 * h22, c02 = h01 * h12 - h02 * h11;
+  const double det = h00 * c00 + h01 * c01 + h02 * c02;
+  if (!(det > 1e-9 * h00 * h11 * h22)) return false;
+  const double c11 = h00 * h22 - h02 * h02, c12 = h01 * h02 - h00 * h12, c22 = h00 * h11 - h01 * h01;
+
+  // Slopes from the disparities around, 0 across a jump.
+  double d = start * config.native, di = 0, dj = 0, score = 0;
+  const double d0 = d;
+  if (u >= kSlope && u < disp.cols - kSlope) {
+    const double s = (disp.row(v)[u + kSlope] - disp.row(v)[u - kSlope]) / (2.0 * kSlope);
+    if (slope_in_range(s)) di = s;
+  }
+  if (v >= kSlope && v < disp.rows - kSlope) {
+    const double s = (disp.row(v + kSlope)[u] - disp.row(v - kSlope)[u]) / (2.0 * kSlope);
+    if (slope_in_range(s)) dj = s;
+  }
+
+  for (int it = 0;; ++it) {
+    double rsum = 0, rsquare = 0, cross = 0, r0 = 0, ri = 0, rj = 0;
+    const double wide = reach * (1 - di);
+    for (int j = -reach; j <= reach; j += kStep) {
+      const std::uint8_t* lrow = left.row(y + j) + x;
+      const std::uint8_t* rrow = right.row(y + j);
+      const double middle = x - d - dj * j;
+      if (!(middle - wide >= 2 && middle + wide <= right.cols - 4)) return false;
+      for (int i = -reach; i <= reach; i += kStep) {
+        const float at = static_cast<float>(middle + i * (1 - di));
+        const int c = static_cast<int>(at);
+        const float t = at - static_cast<float>(c);
+        const float p0 = rrow[c - 1], p1 = rrow[c], p2 = rrow[c + 1], p3 = rrow[c + 2];  // Catmull-Rom
+        const float r =
+            p1 + 0.5f * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
+        const double rg = r * (0.5 * (lrow[i + 1] - lrow[i - 1]));
+        rsum += r, rsquare += r * r, cross += r * lrow[i];
+        r0 += rg, ri += rg * i, rj += rg * j;
+      }
+    }
+    const double rmean = rsum / n, rvariance = rsquare / n - rmean * rmean;
+    if (rvariance < config.min_variance) return false;
+    score = (cross / n - mean * rmean) / std::sqrt(variance * rvariance);
+    if (it == kMaxIterations) break;
+    // Sums of (gain * (r - rmean) - (l - mean)) * g * (1, i, j), and the step they give.
+    const double gain = std::sqrt(variance / rvariance);
+    const double b0 = gain * (r0 - rmean * g0) - (l0 - mean * g0);
+    const double b1 = gain * (ri - rmean * gi) - (li - mean * gi);
+    const double b2 = gain * (rj - rmean * gj) - (lj - mean * gj);
+    const double step = (c00 * b0 + c01 * b1 + c02 * b2) / det;
+    d += step;
+    di += (c01 * b0 + c11 * b1 + c12 * b2) / det;
+    dj += (c02 * b0 + c12 * b1 + c22 * b2) / det;
+    if (!(std::fabs(d - d0) < config.max_shift && slope_in_range(di) && slope_in_range(dj))) return false;
+    if (std::fabs(step) < kDone) break;
+  }
+  if (score < config.min_score) return false;
+  // The window is centred on the nearest full pixel.
+  refined = static_cast<float>((d + di * (u * config.native - x) + dj * (v * config.native - y)) / config.native);
+  return true;
+}
+
+}  // namespace einstar::detail

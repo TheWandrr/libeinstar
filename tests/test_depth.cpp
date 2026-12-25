@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "einstar/depth.hpp"
+#include "refine.hpp"
 
 using namespace einstar;
 
@@ -49,19 +50,31 @@ cv::Mat render(const cv::Mat& texture, double tx, double z_mm, double mm_per_tex
 }
 
 // Renders the slanted plane Z = z_mm + slope * X (world) into a camera at
-// world x = -tx, textured by world X, Y.
+// world x = -tx, textured by world X, Y. Pixels average 3x3 samples, as a
+// camera's do: far parts of the plane have several texels per pixel, and
+// single samples of them would not match between the views.
 cv::Mat render_slanted(const cv::Mat& texture, double tx, double z_mm, double slope, double mm_per_texel) {
-  cv::Mat mapx(H, W, CV_32F), mapy(H, W, CV_32F);
-  for (int v = 0; v < H; ++v)
-    for (int u = 0; u < W; ++u) {
-      const double a = (u - CX) / F, b = (v - CY) / F;
-      const double t = (z_mm - slope * tx) / (1 - slope * a);  // ray (-tx, 0, 0) + t * (a, b, 1)
-      mapx.at<float>(v, u) = static_cast<float>((t * a - tx) / mm_per_texel + texture.cols / 2.0);
-      mapy.at<float>(v, u) = static_cast<float>(t * b / mm_per_texel + texture.rows / 2.0);
+  constexpr int kSamples = 3;
+  std::vector<cv::Mat> part(kSamples * kSamples);
+  cv::parallel_for_({0, static_cast<int>(part.size())}, [&](const cv::Range& range) {
+    for (int s = range.start; s < range.end; ++s) {
+      const double du = (s % kSamples + 0.5) / kSamples - 0.5, dv = (s / kSamples + 0.5) / kSamples - 0.5;
+      cv::Mat mapx(H, W, CV_32F), mapy(H, W, CV_32F), img;
+      for (int v = 0; v < H; ++v)
+        for (int u = 0; u < W; ++u) {
+          const double a = (u + du - CX) / F, b = (v + dv - CY) / F;
+          const double t = (z_mm - slope * tx) / (1 - slope * a);  // ray (-tx, 0, 0) + t * (a, b, 1)
+          mapx.at<float>(v, u) = static_cast<float>((t * a - tx) / mm_per_texel + texture.cols / 2.0);
+          mapy.at<float>(v, u) = static_cast<float>(t * b / mm_per_texel + texture.rows / 2.0);
+        }
+      cv::remap(texture, img, mapx, mapy, cv::INTER_LINEAR, cv::BORDER_REFLECT);
+      img.convertTo(part[s], CV_32F, 1.0 / part.size());
     }
-  cv::Mat img;
-  cv::remap(texture, img, mapx, mapy, cv::INTER_LINEAR, cv::BORDER_REFLECT);
-  return img;
+  });
+  cv::Mat sum = part[0], out;
+  for (std::size_t s = 1; s < part.size(); ++s) sum += part[s];
+  sum.convertTo(out, CV_8U);
+  return out;
 }
 
 // Coverage and median |error| of depth (seen from the camera at the world
@@ -228,6 +241,8 @@ int main() {
   m.cameras[kIrRightCamera] = ideal_camera(-baseline);  // sits at world x = +baseline
 
   StereoDepth sd(m, {W, H});
+  DepthParams refined;
+  refined.refine = true;
   int failures = 0;
   if (std::abs(sd.baseline_mm() - baseline) > 0.5) {
     std::printf("FAIL baseline %.3f\n", sd.baseline_mm());
@@ -261,6 +276,25 @@ int main() {
   std::printf("coverage %.1f%%, median depth %.2f mm (expected %.1f)\n", coverage * 100, median, z);
   if (coverage < 0.8) { std::printf("FAIL coverage\n"); ++failures; }
   if (std::abs(median - z) > 1.0) { std::printf("FAIL depth\n"); ++failures; }
+
+  // Refinement: closer than matching alone on a slanted plane, with nearly all
+  // of its depth, and nothing kept where the images do not match.
+  {
+    const double slope = 0.6;
+    const cv::Mat sl = render_slanted(texture, 0, z, slope, texel);
+    const cv::Mat sr = render_slanted(texture, -baseline, z, slope, texel);
+    const auto [cov0, err0] = slanted_stats(sd.depth_in_color(sl, sr), z, slope, W / 2, W - 16);
+    const auto [cov1, err1] =
+        slanted_stats(StereoDepth(m, {W, H}, refined).depth_in_color(sl, sr), z, slope, W / 2, W - 16);
+    std::printf("refinement: median |error| %.3f mm, %.3f mm without; coverage %.1f%%, %.1f%% without\n", err1, err0,
+                cov1 * 100, cov0 * 100);
+    if (err1 > 0.5 * err0 || cov1 < cov0 - 0.05) { std::printf("FAIL refinement\n"); ++failures; }
+    cv::Mat wrong(H, W, CV_8U), disp(H / 2, W / 2, CV_32F, cv::Scalar(20));
+    cv::randu(wrong, 0, 255);
+    detail::refine_disparity(left, wrong, disp, {});
+    const int kept = cv::countNonZero(disp > 0);
+    if (kept > disp.total() / 100) { std::printf("FAIL refinement kept %d wrong matches\n", kept); ++failures; }
+  }
 
   // Images whose rows do not line up as the calibration says: measured from
   // the images, and matched as well as before once corrected.

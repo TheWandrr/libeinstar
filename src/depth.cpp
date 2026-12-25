@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "match_tiled.hpp"
+#include "refine.hpp"
 
 namespace einstar {
 
@@ -215,6 +216,12 @@ StereoDepth::StereoDepth(const CameraModel& model, cv::Size size, DepthParams pa
   P2s.rowRange(0, 2) *= params.scale;
   cv::initUndistortRectifyMap(camera_matrix(l), distortion_coeffs(l), R1, P1s, scaled_, CV_32FC1, map_l1_, map_l2_);
   cv::initUndistortRectifyMap(camera_matrix(r), distortion_coeffs(r), R2, P2s, scaled_, CV_32FC1, map_r1_, map_r2_);
+  if (params.refine) {
+    const cv::Size full_view(static_cast<int>(std::ceil(std::max(view_l.width, view_r.width))),
+                             static_cast<int>(std::ceil(bottom - top)));
+    cv::initUndistortRectifyMap(K_l_, D_l_, R1, P1, full_view, CV_16SC2, full_l1_, full_l2_);
+    cv::initUndistortRectifyMap(K_r_, D_r_, R2, P2, full_view, CV_16SC2, full_r1_, full_r2_);
+  }
   // Pixels of the rectified views that sample outside the source images.
   const cv::Mat full(size_, CV_8U, cv::Scalar(255));
   const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, {params.block_size, params.block_size});
@@ -351,9 +358,18 @@ cv::Mat StereoDepth::disparity(const cv::Mat& lr, const cv::Mat& rr) const {
 }
 
 cv::Mat StereoDepth::depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_right) const {
+  const cv::Mat& l = left_ == kIrLeftCamera ? ir_left : ir_right;
+  const cv::Mat& r = left_ == kIrLeftCamera ? ir_right : ir_left;
   cv::Mat lr, rr;
-  rectify(left_ == kIrLeftCamera ? ir_left : ir_right, left_ == kIrLeftCamera ? ir_right : ir_left, lr, rr);
-  const cv::Mat disp = disparity(lr, rr);
+  rectify(l, r, lr, rr);
+  cv::Mat disp = disparity(lr, rr);
+  if (params_.refine) {
+    cv::remap(l, lr, full_l1_, full_l2_, cv::INTER_LINEAR);
+    cv::remap(r, rr, full_r1_, full_r2_, cv::INTER_LINEAR);
+    detail::RefineConfig config;
+    config.native = 1 / params_.scale;
+    detail::refine_disparity(lr, rr, disp, config);
+  }
 
   cv::Mat depth(size_, CV_32F, cv::Scalar(0));
   const double fx = color_K_.at<double>(0, 0), fy = color_K_.at<double>(1, 1);

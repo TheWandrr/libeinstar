@@ -7,7 +7,8 @@
 // lighting and 3:1 trigger ratio from a V2.10 unit (ScanSettings::exstar_v210).
 //
 // Depth options (defaults as in DepthParams): --min-depth-mm N, --max-depth-mm N,
-// --scale S, --single-pass (match only at stretch 1), --row-offset PX
+// --scale S, --single-pass (match only at stretch 1), --refine
+// (DepthParams::refine), --row-offset PX
 // (DepthParams::row_offset_px, measured on the first frames unless given) and --backend
 // auto|cpu|metal|cuda-sgbm|cuda (MatchBackend; auto is metal on Apple
 // silicon, cuda-sgbm in a build with EINSTAR_WITH_CUDA on an NVIDIA GPU, else
@@ -408,6 +409,7 @@ int main(int argc, char** argv) {
       measure_rows = false;
     }
     else if (a == "--single-pass") params.stretches = {1.0};
+    else if (a == "--refine") params.refine = true;
     else if (a == "--backend" && i + 1 < argc) {
       const auto b = parse_match_backend(argv[++i]);
       if (!b) {
@@ -425,7 +427,7 @@ int main(int argc, char** argv) {
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
                  "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--exstar-lighting] [--no-markers] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
-                 "       depth: [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--row-offset PX] [--backend B]\n",
+                 "       depth: [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;
   }
