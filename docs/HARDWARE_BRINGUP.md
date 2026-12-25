@@ -94,6 +94,11 @@ einstar-rgbd ~/scans/box                          # Ctrl-C to stop
 python3 tools/einstar_fusion.py ~/scans/box --follow
 ```
 
+`einstar-rgbd --range close|normal|far` limits the depth to 130-350, 200-600
+or 400-1400 mm; give the fusion a matching `--max-depth-mm`. Depth noise on a
+flat wall (with `--refine`, spread around a flat patch) was 0.05 mm at 200 mm, 0.09 mm at 400 mm, 0.26 mm at 640 mm and about
+1.1 mm at 1050 mm, the farthest tried.
+
 The preview shows the colour view with the distance to the surface in the
 centre box (green when in range) and the tracking state, next to the model
 seen from the scanner. Press q to finish; the mesh is written to
