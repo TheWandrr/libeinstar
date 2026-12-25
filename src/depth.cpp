@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "match_tiled.hpp"
+#include "opening.hpp"
 #include "refine.hpp"
 
 namespace einstar {
@@ -552,7 +553,7 @@ namespace {
 // ellipse-fill tests drop glints and small print.
 std::vector<cv::Point2f> bright_blobs(const cv::Mat& img) {
   cv::Mat top, bin;
-  cv::morphologyEx(img, top, cv::MORPH_TOPHAT, cv::getStructuringElement(cv::MORPH_ELLIPSE, {51, 51}));
+  cv::subtract(img, detail::open_ellipse(img, 51), top);
   cv::threshold(top, bin, 70, 255, cv::THRESH_BINARY);
   cv::morphologyEx(bin, bin, cv::MORPH_OPEN, cv::getStructuringElement(cv::MORPH_ELLIPSE, {7, 7}));
   std::vector<std::vector<cv::Point>> contours;
