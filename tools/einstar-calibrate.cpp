@@ -2,6 +2,7 @@
 //
 //   einstar-calibrate OUT.data_cm [--save-images DIR]     live from the scanner
 //   einstar-calibrate OUT.data_cm --images DIR            from saved images
+//   einstar-calibrate --white CALIB.data_cm               white balance only
 //
 // Live, a window shows the colour camera and a chart of the 15 views needed:
 // straight on and from four sides, each from near, middle and far. Move the
@@ -18,6 +19,15 @@
 // --images reads frame_NNNNNN_camN.pgm as saved by --save-images, or the
 // imageLeftN/imageRightN/imageTexN.bmp of EXStar's calibrate_image_read (these
 // need --calib, too). --spacing-mm is the distance between dots (28).
+//
+// --white makes the colour camera's colours natural, for a calibration that is
+// there already: lay the board on the table with its plain white back up, out
+// of the sun, and hold the scanner straight above it, 30 cm (12 in) away. The
+// lamp is green while it measures, which takes 2 seconds; then the scanner's
+// white light goes off for a moment, to tell it from the light of the room.
+// The result goes to CALIB.colour, where --calib CALIB.data_cm --natural-colours
+// of the other tools finds it. It keeps the colour matrix that is there, or takes that of
+// --calib, which can be EXStar's directory with ParaCCM_0.txt.
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #ifdef EINSTAR_HAS_WINDOWS
@@ -34,16 +44,19 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "einstar/board.hpp"
 #include "einstar/calibration.hpp"
+#include "einstar/color.hpp"
 #include "einstar/depth.hpp"
 #include "einstar/device.hpp"
 
@@ -281,27 +294,70 @@ void save_set(const fs::path& dir, const RawSet& set, int n) {
 struct Options {
   std::string out, calib, images, save, preview_to;
   double spacing_mm = kBoardSpacingMm;
-  bool window = true;
+  bool window = true, white = false;
+};
+
+// The newest images of the three cameras that belong together.
+class ImageSets {
+ public:
+  void add(const Frame& f) {
+    const auto cam = f.info.camera_index();
+    if (!cam) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (f.info.frame_id != id_) collecting_ = {}, id_ = f.info.frame_id;
+    collecting_[*cam] = cv::Mat(kHeight, kWidth, CV_8UC1, const_cast<std::uint8_t*>(f.data.data())).clone();
+    if (std::any_of(collecting_.begin(), collecting_.end(), [](const cv::Mat& i) { return i.empty(); })) return;
+    latest_ = std::move(collecting_);  // older ones are dropped
+    collecting_ = {};
+    ready_.notify_one();
+  }
+  // Nothing after 10 s without images, or if the program is to stop.
+  std::optional<RawSet> next() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (int i = 0; i < 50 && !g_stop; ++i)
+      if (ready_.wait_for(lock, std::chrono::milliseconds(200), [&] { return latest_.has_value(); }))
+        return std::exchange(latest_, std::nullopt);
+    if (!g_stop) std::fprintf(stderr, "no images from the scanner for 10 s\n");
+    return std::nullopt;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  RawSet collecting_;
+  std::uint32_t id_ = 0;
+  std::optional<RawSet> latest_;
+};
+
+// Shows a picture in a window, or writes it to --preview-to; the key pressed.
+class Screen {
+ public:
+  explicit Screen(const Options& o) : to_(o.preview_to), window_(o.window) {}
+  int show(const std::function<cv::Mat()>& draw) {
+    if (!to_.empty()) cv::imwrite(to_, draw());
+#ifdef EINSTAR_HAS_WINDOWS
+    if (window_) try {
+      static const char* const kTitle = "Einstar calibration";
+      cv::imshow(kTitle, draw());
+      const int key = cv::waitKey(1) & 0xff;
+      return cv::getWindowProperty(kTitle, cv::WND_PROP_VISIBLE) < 1 ? 'q' : key;
+    } catch (const cv::Exception& e) {
+      std::fprintf(stderr, "no window (%s); the lamp shows what to do\n", e.what());
+      window_ = false;
+    }
+#endif
+    return 0;
+  }
+
+ private:
+  std::string to_;
+  [[maybe_unused]] bool window_;
 };
 
 // Views from the scanner; empty if given up.
 std::vector<BoardView> capture(Device& dev, const CameraModel& model, const Options& o) {
-  std::mutex m;
-  std::condition_variable cv_ready;
-  RawSet collecting;
-  std::uint32_t id = 0;
-  std::optional<RawSet> latest;
-  auto stream = dev.start_stream([&](Frame&& f) {
-    const auto cam = f.info.camera_index();
-    if (!cam) return;
-    std::lock_guard<std::mutex> lock(m);
-    if (f.info.frame_id != id) collecting = {}, id = f.info.frame_id;
-    collecting[*cam] = cv::Mat(kHeight, kWidth, CV_8UC1, f.data.data()).clone();
-    if (std::any_of(collecting.begin(), collecting.end(), [](const cv::Mat& i) { return i.empty(); })) return;
-    latest = std::move(collecting);  // older ones are dropped
-    collecting = {};
-    cv_ready.notify_one();
-  }, static_cast<std::size_t>(kWidth) * kHeight);
+  ImageSets sets;
+  auto stream = dev.start_stream([&](Frame&& f) { sets.add(f); }, static_cast<std::size_t>(kWidth) * kHeight);
   if (!stream) {
     std::fprintf(stderr, "stream failed: %s\n", stream.error().message.c_str());
     return {};
@@ -325,25 +381,14 @@ std::vector<BoardView> capture(Device& dev, const CameraModel& model, const Opti
   Guide guide(model, o.spacing_mm);
   BoardExposure ir(settings.ir_exposure_us), color(settings.color_exposure_us);
   std::string said;
-#ifdef EINSTAR_HAS_WINDOWS
-  bool window = o.window;
-#endif
-  auto last_set = std::chrono::steady_clock::now();
+  Screen screen(o);
   while (!give_up && !g_stop && !guide.complete()) {
-    RawSet set;
-    {
-      std::unique_lock<std::mutex> lock(m);
-      if (!cv_ready.wait_for(lock, std::chrono::milliseconds(200), [&] { return latest.has_value(); })) {
-        if (std::chrono::steady_clock::now() - last_set > std::chrono::seconds(10)) {
-          std::fprintf(stderr, "no images from the scanner for 10 s\n");
-          give_up = true;
-        }
-        continue;
-      }
-      set = std::move(*latest);
-      latest.reset();
+    const auto next = sets.next();
+    if (!next) {
+      give_up = true;
+      break;
     }
-    last_set = std::chrono::steady_clock::now();
+    const RawSet& set = *next;
     const BoardView view = find_in(set);
     if (guide.see(view)) {
       if (!o.save.empty()) save_set(o.save, set, static_cast<int>(views.size()));
@@ -363,19 +408,9 @@ std::vector<BoardView> capture(Device& dev, const CameraModel& model, const Opti
     }
     if (const auto us = color.update(grey_image(set[2], 2), view[kColorCamera]))
       if (!dev.set_exposure_us(2, *us)) std::fprintf(stderr, "cannot set the exposure\n");
-    if (!o.preview_to.empty()) cv::imwrite(o.preview_to, guide.draw(set[2]));
-#ifdef EINSTAR_HAS_WINDOWS
-    if (window) try {
-      static const char* const kTitle = "Einstar calibration";
-      cv::imshow(kTitle, guide.draw(set[2]));
-      const int key = cv::waitKey(1) & 0xff;
-      if (key == 'q' || key == 27 || cv::getWindowProperty(kTitle, cv::WND_PROP_VISIBLE) < 1) give_up = true;
-      if ((key == '\r' || key == '\n') && guide.count() >= 10) break;
-    } catch (const cv::Exception& e) {
-      std::fprintf(stderr, "no window (%s); the lamp shows what to do\n", e.what());
-      window = false;
-    }
-#endif
+    const int key = screen.show([&] { return guide.draw(set[2]); });
+    if (key == 'q' || key == 27) give_up = true;
+    if ((key == '\r' || key == '\n') && guide.count() >= 10) break;
   }
   dev.stop_scanning();
   dev.lights_off();
@@ -383,6 +418,109 @@ std::vector<BoardView> capture(Device& dev, const CameraModel& model, const Opti
   dev.stop_stream();
   if (give_up || g_stop) return {};
   return views;
+}
+
+// White balance: a plain white surface with the scanner's light, and without.
+int white_balance(Device& dev, const Options& o) {
+  auto c = load_color_correction(o.calib.empty() ? o.out : o.calib);
+  if (!c && !o.calib.empty()) {
+    std::fprintf(stderr, "%s holds no colour correction\n", o.calib.c_str());
+    return 1;
+  }
+  if (!c) c = ColorCorrection{};
+  ImageSets sets;
+  auto stream = dev.start_stream([&](Frame&& f) { sets.add(f); }, static_cast<std::size_t>(kWidth) * kHeight);
+  if (!stream) {
+    std::fprintf(stderr, "stream failed: %s\n", stream.error().message.c_str());
+    return 1;
+  }
+  ScanSettings settings;  // the white light as when scanning
+  settings.laser_percent = 0;
+  std::uint32_t exposure = settings.color_exposure_us;
+  const auto applied = dev.apply(settings);
+  const auto started = applied ? dev.start_scanning(settings) : applied;
+  if (!started) std::fprintf(stderr, "starting the cameras failed: %s\n", started.error().message.c_str());
+  std::printf("Hold the scanner straight above the plain white back of the board, 300 mm (12 in) away.\n");
+
+  constexpr int kImages = 6, kSettle = 4;  // kSettle: images from before a change of the light or the exposure
+  Screen screen(o);
+  std::optional<DistanceLamp> lamp;
+  std::string hint = "Hold the scanner above the white back of the board", said;
+  bool lights = true, done = false;
+  int wait = kSettle, n = 0, shown = 0;
+  cv::Vec3d sum, lit;
+  bool give_up = !started.ok();
+  while (!give_up && !g_stop && shown < 15) {
+    const auto set = sets.next();
+    if (!set) break;
+    const cv::Mat& raw = (*set)[2];
+    if (done) ++shown;  // the new colours, for a moment
+    else if (wait > 0) --wait;
+    else if (const WhitePatch p = white_patch(raw); lights) {
+      const double level = std::max({p.rgb[0], p.rgb[1], p.rgb[2]});
+      const auto next = static_cast<std::uint32_t>(std::clamp(exposure * 140 / std::max(level, 10.), 200., 10000.));
+      if (p.check == WhiteCheck::Ok) {
+        hint = "Hold still...";
+        sum += p.rgb;
+        if (++n == kImages) {
+          lit = sum / n, sum = {}, n = 0, wait = kSettle, lights = false;
+          if (!dev.set_strobe_brightness(1, 0)) give_up = true;
+        }
+      } else {
+        sum = {}, n = 0;
+        if (p.check == WhiteCheck::NotPlain) hint = "Something else is in the box: only white should be";
+        else {
+          hint = p.check == WhiteCheck::TooDark ? "Too dark: move closer" : "Too bright: move away";
+          if (next != exposure) {
+            exposure = next, wait = kSettle, hint = "Hold the scanner above the white back of the board";
+            if (!dev.set_exposure_us(2, exposure)) give_up = true;
+          }
+        }
+      }
+    } else {
+      sum += p.rgb;
+      if (++n == kImages) {
+        const auto gain = white_gain(lit, sum / n);
+        sum = {}, n = 0, wait = kSettle, lights = true;
+        if (!dev.set_strobe_brightness(1, settings.strobe_route1)) give_up = true;
+        if (gain) {
+          c->gain = *gain, done = true, hint = "Done: these are the colours now";
+        } else hint = "Too much other light, or not white: try again";
+      }
+    }
+    const DistanceLamp l = done || !lights || n > 0 ? DistanceLamp::Green : DistanceLamp::Blue;
+    if (lamp != l && dev.set_distance_lamp(l).ok()) lamp = l;
+    if (hint != said) std::printf("%s\n", hint.c_str()), said = hint;
+    const int key = screen.show([&] {
+      cv::Mat bgr;
+      cv::cvtColor(raw, bgr, cv::COLOR_BayerRG2BGR);
+      bgr = c->apply(bgr);
+      const cv::Scalar color = lamp == DistanceLamp::Green ? cv::Scalar(80, 220, 80) : cv::Scalar(0, 220, 255);
+      cv::rectangle(bgr, white_area(bgr.size()), color, 4);
+      cv::Mat view;
+      cv::resize(bgr, view, {960, 768}, 0, 0, cv::INTER_AREA);
+      cv::rectangle(view, cv::Rect(0, 0, view.cols, 56), cv::Scalar(0, 0, 0), cv::FILLED);
+      cv::putText(view, hint, {16, 38}, cv::FONT_HERSHEY_SIMPLEX, 1.0, color, 2, cv::LINE_AA);
+      return view;
+    });
+    if (key == 'q' || key == 27) break;
+  }
+  dev.stop_scanning();
+  dev.lights_off();
+  (void)dev.set_distance_lamp(DistanceLamp::Off);
+  dev.stop_stream();
+  if (!done) {
+    std::printf("no white balance: nothing was written\n");
+    return 1;
+  }
+  const std::string to = color_correction_path(o.out);
+  if (!save_color_correction(to, *c)) {
+    std::fprintf(stderr, "cannot write %s\n", to.c_str());
+    return 1;
+  }
+  std::printf("white balance: red x %.2f, blue x %.2f; wrote %s, which --calib %s --natural-colours uses\n", c->gain[0], c->gain[2], to.c_str(),
+              o.out.c_str());
+  return 0;
 }
 
 std::vector<BoardView> read_images(const fs::path& dir) {
@@ -466,21 +604,27 @@ int main(int argc, char** argv) {
     else if (a == "--preview-to" && more) o.preview_to = argv[++i], o.window = false;
     else if (a == "--spacing-mm" && more) o.spacing_mm = std::strtod(argv[++i], nullptr);
     else if (a == "--no-preview") o.window = false;
+    else if (a == "--white") o.white = true;
     else if (o.out.empty() && a[0] != '-') o.out = a;
     else {
       std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
       return 2;
     }
   }
-  if (o.out.empty() || !(o.spacing_mm > 0) || (!o.images.empty() && o.calib.empty())) {
+  if (o.out.empty() || !(o.spacing_mm > 0) || (!o.images.empty() && (o.calib.empty() || o.white))) {
     std::fprintf(stderr,
                  "usage: %s OUT.data_cm [--calib FILE] [--save-images DIR] [--spacing-mm N] [--no-preview]\n"
-                 "       %s OUT.data_cm --calib FILE --images DIR [--spacing-mm N]\n",
-                 argv[0], argv[0]);
+                 "       %s OUT.data_cm --calib FILE --images DIR [--spacing-mm N]\n"
+                 "       %s --white CALIB.data_cm [--calib DIR] [--no-preview]\n",
+                 argv[0], argv[0], argv[0]);
     return 2;
   }
   std::error_code ec;
-  if (fs::exists(o.out)) {
+  if (o.white && !fs::is_regular_file(o.out)) {
+    std::fprintf(stderr, "--white %s: no such calibration\n", o.out.c_str());
+    return 2;
+  }
+  if (!o.white && fs::exists(o.out)) {
     std::fprintf(stderr, "%s exists already; choose another name\n", o.out.c_str());
     return 2;
   }
@@ -506,6 +650,7 @@ int main(int argc, char** argv) {
     }
     dev = std::move(opened.value());
   }
+  if (o.white) return white_balance(*dev, o);
   std::optional<CameraModel> start;
   if (!o.calib.empty()) {
     const auto loaded = load_calibration(o.calib);

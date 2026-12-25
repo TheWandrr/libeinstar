@@ -52,6 +52,8 @@ or run `scripts/einstar-bringup.sh build`.
 - `einstar-calibrate OUT.data_cm` recalibrates the cameras with SHINING's dot
   board: a window (and the scanner's lamp) shows which of 15 views to take.
   Use the result with `--calib`; nothing is written to the scanner.
+  `einstar-calibrate --white OUT.data_cm` then sets the white balance with the
+  board's plain white back, for `einstar-rgbd --natural-colours`.
 
 ## Safety
 

@@ -128,6 +128,8 @@ against a measured object is not yet checked.
 | `handshake reply` timeout | interface or endpoint mismatch | `kEpCommand*` in `protocol.hpp` |
 | `bad reply: command group mismatch` / `opcode mismatch` | XOR mask on, or wrong framing | try `--mask` |
 | stream frames never complete | stream header offsets | `stream.hpp`; save a raw transfer |
+| colours look dark and greenish | they are as the sensor measures them | `einstar-rgbd --natural-colours` |
+| with that a little green, red or blue | white balance | `einstar-calibrate --white CALIB.data_cm`: board on the table, white back up, scanner 30 cm above it |
 | colours look wrong | Bayer pattern | `COLOR_BayerRG2BGR` in `CameraEinstar.cpp` |
 
 ## Best evidence: a USB capture of EXStar
