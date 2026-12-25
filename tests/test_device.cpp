@@ -157,6 +157,17 @@ TEST(device_start_and_stop_scanning_follow_vendor_sequence) {
   CHECK(rx[5].opcode == 0x41 && rx[5].payload == std::vector<std::uint8_t>{0x00});
 }
 
+TEST(device_lights_off_tries_every_light) {
+  OpenOptions options;
+  options.allow_writes = true;
+  auto o = open_fake(options);
+  if (!o.device) return;
+  const auto before = o.scanner->received().size();
+  o.scanner->corrupt_replies = 5;  // the first light's command fails for good
+  CHECK(!o.device->lights_off().ok());
+  CHECK(o.scanner->received().size() == before + 5 + 2);
+}
+
 TEST(device_reads_custom_info_across_pages) {
   auto o = open_fake({}, [](FakeScanner& f) {
     for (int p = 0; p < 2; ++p) {

@@ -625,9 +625,11 @@ Status Device::apply(const ScanSettings& s) {
 }
 
 Status Device::lights_off() {
-  if (Status st = set_strobe_brightness(0, 0); !st) return st;
-  if (Status st = set_strobe_brightness(1, 0); !st) return st;
-  return set_laser_brightness(0);
+  // Turn off what can be, whatever fails; the first failure is reported.
+  const Status all[] = {set_strobe_brightness(0, 0), set_strobe_brightness(1, 0), set_laser_brightness(0)};
+  for (const Status& st : all)
+    if (!st) return st;
+  return Ok{};
 }
 
 Status Device::start_stream(FrameCallback cb, std::size_t frame_size) {
