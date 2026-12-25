@@ -39,6 +39,11 @@
 // the scene now: red where it is too bright for depth, blue where too dark.
 // OUT_DIR/near is there while the scanner is too near for depth, with the
 // distance in mm.
+// Several frames are worked on at once. When that is not fast enough for the
+// scanner, the matching at the second stretch is left out while a frame waits,
+// and if that does not do, frames are. OUT_DIR/pace tells how it goes: how many
+// frames the scanner took since the start, how many of them were used, and how
+// many of those without the second stretch.
 // The lamp on the back of the scanner shows the distance to what is in the
 // middle of the view: blue = move closer, green = good, red = move away
 // (distance_lamp), off = no depth there.
@@ -275,6 +280,8 @@ class Writer {
 
   // Keep light.jpg up to date (see light_view).
   void show_light() { light_ = true; }
+  // See StereoDepth::Hurried.
+  void hurry_when(StereoDepth::Hurried hurried) { hurried_ = std::move(hurried); }
   // Also keep the camera images of every frame, in the format of --replay.
   void save_raw_to(fs::path dir) { raw_dir_ = std::move(dir); }
 
@@ -305,7 +312,7 @@ class Writer {
       }
     });
     if (light_) draw_light(left);
-    const cv::Mat depth_mm = depth->depth_in_color(left, right);
+    const cv::Mat depth_mm = depth->depth_in_color(left, right, hurried_);
     cv::Mat d16, d;
     depth_mm.convertTo(d16, CV_16U, 10.0);
     cv::resize(d16, d, {kWidth / 2, kHeight / 2}, 0, 0, cv::INTER_NEAREST);
@@ -344,7 +351,7 @@ class Writer {
   void finish() {
     std::error_code ec;
     if (drawing_.valid()) drawing_.wait();
-    for (const char* name : {"now_c.png", "now_d.png", "light.jpg", "near"}) fs::remove(dir_ / name, ec);
+    for (const char* name : {"now_c.png", "now_d.png", "light.jpg", "near", "pace"}) fs::remove(dir_ / name, ec);
     std::ofstream(dir_ / "done") << count() << '\n';
   }
 
@@ -411,6 +418,7 @@ class Writer {
   std::condition_variable turn_;
   bool stopped_ = false;
   fs::path dir_, raw_dir_;
+  StereoDepth::Hurried hurried_;
   std::atomic<bool> raw_failed_{false};
   AlignedDepth& depth_;
   std::optional<ColorCorrection> colors_;
@@ -429,8 +437,9 @@ class Writer {
 // called after each frame in the same way.
 void process(Writer& writer, const std::function<std::optional<FrameSet>()>& next,
              const std::function<void(const Written&)>& done = {}) {
-  // Two at a time: while one is matched on the GPU, the CPU prepares the next.
-  constexpr int kWorkers = 2;
+  // Three at a time: the GPU matches one after the other, and what is done on
+  // the CPU before and after that takes about twice as long.
+  constexpr int kWorkers = 3;
   std::mutex next_mutex, done_mutex;
   std::atomic<bool> failed{false};
   int taken = 0;
@@ -502,8 +511,41 @@ int replay(Writer& writer, AlignedDepth& depth, const std::string& dir) {
   return 0;
 }
 
+// Whether the computer keeps up with the scanner: OUT_DIR/pace.
+class Pace {
+ public:
+  explicit Pace(fs::path dir) : dir_(std::move(dir)) {}
+  // An image of set `id` came. Sets that were lost on the way count, too.
+  void came(std::uint32_t id) {
+    if (last_ && id == *last_) return;
+    taken_ += last_ && id > *last_ && id - *last_ < 100 ? id - *last_ : 1;
+    last_ = id;
+  }
+  void shortened() { ++shortened_; }
+  void used() {
+    ++used_;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - told_ < std::chrono::milliseconds(300)) return;
+    told_ = now;
+    std::ofstream(dir_ / ".pace") << taken_ << ' ' << used_ << ' ' << shortened_ << '\n';
+    std::error_code ec;
+    fs::rename(dir_ / ".pace", dir_ / "pace", ec);
+  }
+  void say() const {
+    std::printf("the scanner took %ld frames; %ld were used, %ld of them without the second stretch\n", taken_.load(),
+                used_, shortened_.load());
+  }
+
+ private:
+  fs::path dir_;
+  std::optional<std::uint32_t> last_;
+  std::atomic<long> taken_{0}, shortened_{0};
+  long used_ = 0;
+  std::chrono::steady_clock::time_point told_{};
+};
+
 int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRange* range, int seconds,
-         const fs::path& buttons_dir) {
+         const fs::path& dir, bool with_buttons) {
   std::mutex m;
   std::condition_variable ready_cv;
   std::map<std::uint32_t, FrameSet> pending;
@@ -511,6 +553,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRa
   cv::Mat last_color;
   std::uint32_t current = 0;  // set of the latest image
   int discard = 2;  // the first sets after the trigger starts are overexposed (as in CameraEinstar)
+  Pace pace(dir);
   auto s = dev.start_stream([&](Frame&& f) {
     const auto cam = f.info.camera_index();
     if (!cam) return;
@@ -533,6 +576,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRa
     // set starts.
     if (f.info.frame_id != current) finish(current, last_color);
     current = f.info.frame_id;
+    if (discard == 0) pace.came(current);
     if (*cam == 2) {
       last_color = img;
       finish(current, img);
@@ -566,7 +610,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRa
   const AutoExposure ae;
   std::atomic<std::uint32_t> exposure{settings.ir_exposure_us};
   std::optional<ButtonWatch> buttons;
-  if (!buttons_dir.empty()) buttons.emplace(dev, buttons_dir);
+  if (with_buttons) buttons.emplace(dev, dir);
   std::optional<std::chrono::steady_clock::time_point> start;  // of the first frame that is kept
   if (!buttons) start = std::chrono::steady_clock::now();
   const auto next_set = [&]() -> std::optional<FrameSet> {
@@ -588,10 +632,17 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRa
     }
     return set;
   };
+  writer.hurry_when([&] {
+    std::lock_guard<std::mutex> lock(m);
+    if (ready.empty()) return false;
+    pace.shortened();
+    return true;
+  });
   int written = 0;
   try {
     process(writer, next_set, [&](const Written& w) {
       const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
+      pace.used();
       if (!w.kept && ms.count() / 400 % 2) lamp.off();  // blinks: nothing is kept now
       else lamp.show(w.distance_mm);
       if (w.kept && ++written % 20 == 0)
@@ -603,6 +654,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRa
     return 1;
   }
   stop();
+  pace.say();
   return 0;
 }
 
@@ -753,7 +805,7 @@ int main(int argc, char** argv) {
   Writer writer(out, *depth, colors, markers);
   if (!raw_dir.empty()) writer.save_raw_to(raw_dir);
   if (dev) writer.show_light();
-  const int rc = dev ? live(*dev, writer, settings, range, seconds, buttons ? fs::path(out) : fs::path()) : replay(writer, *depth, replay_dir);
+  const int rc = dev ? live(*dev, writer, settings, range, seconds, out, buttons) : replay(writer, *depth, replay_dir);
   writer.finish();
   std::printf("wrote %d frames to %s\n", writer.count(), out.c_str());
   return rc;

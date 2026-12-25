@@ -9,6 +9,7 @@
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -153,11 +154,15 @@ class StereoDepth {
 
   // Rectified, scaled IR pair; inputs must already be ordered left, right.
   void rectify(const cv::Mat& left, const cv::Mat& right, cv::Mat& left_rect, cv::Mat& right_rect) const;
+  // Asked before each of DepthParams::stretches after the first; true leaves
+  // the rest out. For a moment when the next images wait already: a frame with
+  // less depth on slanted surfaces is better than none.
+  using Hurried = std::function<bool()>;
   // CV_32F, scaled pixels; invalid pixels are -infinity.
-  cv::Mat disparity(const cv::Mat& left_rect, const cv::Mat& right_rect) const;
+  cv::Mat disparity(const cv::Mat& left_rect, const cv::Mat& right_rect, const Hurried& hurried = {}) const;
   // Depth in millimetres (CV_32F, 0 = unknown) in the undistorted colour frame,
   // from the images of calibration cameras kIrLeftCamera and kIrRightCamera.
-  cv::Mat depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_right) const;
+  cv::Mat depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_right, const Hurried& hurried = {}) const;
   cv::Mat undistort_color(const cv::Mat& bgr) const;
   // Retro-reflective markers: bright round blobs found in both full-resolution
   // IR images, matched along rectified rows and triangulated. Points are in

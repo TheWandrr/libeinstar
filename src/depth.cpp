@@ -375,7 +375,7 @@ std::optional<double> StereoDepth::near_distance(const cv::Mat& ir_left, const c
   return static_cast<std::size_t>(near) >= std::max(kMinPatches, z.size() / 2) ? std::optional(middle) : std::nullopt;
 }
 
-cv::Mat StereoDepth::disparity(const cv::Mat& lr, const cv::Mat& rr) const {
+cv::Mat StereoDepth::disparity(const cv::Mat& lr, const cv::Mat& rr, const Hurried& hurried) const {
   // Speckle brightness varies a lot across a frame (bright near faces, dim
   // far ones); equalising local contrast lets one cost scale fit both.
   cv::Mat le = lr, re = rr;
@@ -387,8 +387,11 @@ cv::Mat StereoDepth::disparity(const cv::Mat& lr, const cv::Mat& rr) const {
   constexpr float invalid = -std::numeric_limits<float>::infinity();
   cv::Mat d(lr.size(), CV_32F, cv::Scalar(invalid));
   const double last_u = lr.cols - 1;
+  bool first = true;
   for (const double k : params_.stretches) {
     if (k <= 0) continue;
+    if (!first && hurried && hurried()) break;
+    first = false;
     cv::Mat rk = re;
     if (k != 1.0)
       cv::resize(re, rk, {std::max(1, static_cast<int>(std::lround(re.cols * k))), re.rows}, 0, 0,
@@ -416,12 +419,12 @@ cv::Mat StereoDepth::disparity(const cv::Mat& lr, const cv::Mat& rr) const {
   return d;
 }
 
-cv::Mat StereoDepth::depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_right) const {
+cv::Mat StereoDepth::depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_right, const Hurried& hurried) const {
   const cv::Mat& l = left_ == kIrLeftCamera ? ir_left : ir_right;
   const cv::Mat& r = left_ == kIrLeftCamera ? ir_right : ir_left;
   cv::Mat lr, rr;
   rectify(l, r, lr, rr);
-  cv::Mat disp = disparity(lr, rr);
+  cv::Mat disp = disparity(lr, rr, hurried);
   if (params_.refine) {
     cv::remap(l, lr, full_l1_, full_l2_, cv::INTER_LINEAR);
     cv::remap(r, rr, full_r1_, full_r2_, cv::INTER_LINEAR);

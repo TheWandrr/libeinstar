@@ -357,6 +357,9 @@ bool cuda_device_present() {
 
 void cuda_sgbm_run(const std::uint8_t* left, const std::uint8_t* right, const CudaSgbmParams& c, std::int16_t* result) {
   static Buffers& b = *new Buffers;
+  // Sleep while the GPU works: by default a thread that waits for it keeps a
+  // processor busy, and the other frames need that.
+  [[maybe_unused]] static const cudaError_t sleeps = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
   cudaGetLastError();  // forget errors of other CUDA users
   Params p{};
   p.W = c.width;

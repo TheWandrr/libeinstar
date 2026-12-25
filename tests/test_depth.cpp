@@ -252,6 +252,19 @@ int main() {
   const cv::Mat left = render(texture, 0, z, texel);
   const cv::Mat right = render(texture, -baseline, z, texel);
   const cv::Mat depth = sd.depth_in_color(left, right);
+  // In a hurry only the first stretch is matched, as if there were no other.
+  {
+    DepthParams one;
+    one.stretches = {1.0};
+    int asked = 0;
+    const cv::Mat hurried = sd.depth_in_color(left, right, [&] { return ++asked > 0; });
+    const cv::Mat calm = sd.depth_in_color(left, right, [&] { return ++asked < 0; });
+    if (asked != 2 || cv::countNonZero(hurried != StereoDepth(m, {W, H}, one).depth_in_color(left, right)) ||
+        cv::countNonZero(calm != depth)) {
+      std::printf("FAIL hurried: asked %d times\n", asked);
+      ++failures;
+    }
+  }
   if (std::getenv("EINSTAR_DEBUG")) {
     cv::Mat lr, rr;
     sd.rectify(left, right, lr, rr);
