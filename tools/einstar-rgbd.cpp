@@ -6,6 +6,11 @@
 // Live scans use ScanSettings' defaults, or with --exstar-lighting EXStar's
 // lighting and 3:1 trigger ratio from a V2.10 unit (ScanSettings::exstar_v210).
 //
+// --range close|normal|far limits the scan to 130-350, 200-600 or 400-1400 mm
+// (default 130-800) and makes the distance lamp green in the middle of that.
+// Depth inside is as with the default range, but found faster, as there is
+// less to search. tools/einstar_fusion.py needs a --max-depth-mm to match.
+//
 // Depth options (defaults as in DepthParams): --min-depth-mm N, --max-depth-mm N,
 // --scale S, --single-pass (match only at stretch 1), --refine
 // (DepthParams::refine), --row-offset PX
@@ -47,6 +52,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -144,11 +150,25 @@ double middle_distance(const cv::Mat& depth_mm) {
   return z[z.size() / 2];
 }
 
+// Depth limits for --range.
+struct ScanRange {
+  const char* name;
+  float min_mm, max_mm;     // depth limits
+  double near_mm, far_mm;   // the lamp is green between these
+};
+constexpr ScanRange kRanges[] = {
+    {"close", 130, 350, 160, 300},
+    {"normal", 200, 600, 250, 500},
+    {"far", 400, 1400, 500, 1100},
+};
+
 // Shows the scan distance on the scanner; gives up if the scanner refuses.
 class Lamp {
  public:
-  explicit Lamp(Device& dev) : dev_(dev) {}
-  void show(double distance_mm) { set(distance_lamp(distance_mm)); }
+  Lamp(Device& dev, const ScanRange* range) : dev_(dev), range_(range) {}
+  void show(double distance_mm) {
+    set(range_ ? distance_lamp(distance_mm, range_->near_mm, range_->far_mm) : distance_lamp(distance_mm));
+  }
   void off() { set(DistanceLamp::Off); }
 
  private:
@@ -161,6 +181,7 @@ class Lamp {
     shown_ = lamp;
   }
   Device& dev_;
+  const ScanRange* range_;  // null: distance_lamp's own limits
   std::optional<DistanceLamp> shown_;
   bool failed_ = false;
 };
@@ -347,7 +368,7 @@ int replay(Writer& writer, AlignedDepth& depth, const std::string& dir) {
   return 0;
 }
 
-int live(Device& dev, Writer& writer, const ScanSettings& settings, int seconds) {
+int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRange* range, int seconds) {
   std::mutex m;
   std::condition_variable ready_cv;
   std::map<std::uint32_t, FrameSet> pending;
@@ -389,7 +410,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, int seconds)
     std::fprintf(stderr, "stream failed: %s\n", s.error().message.c_str());
     return 1;
   }
-  Lamp lamp(dev);
+  Lamp lamp(dev, range);
   const auto stop = [&] {
     if (auto st = dev.stop_scanning(); !st)
       std::fprintf(stderr, "stop scanning failed: %s\n", st.error().message.c_str());
@@ -450,6 +471,8 @@ int main(int argc, char** argv) {
   int seconds = 0;
   DepthParams params;
   ScanSettings settings;
+  const ScanRange* range = nullptr;
+  std::optional<float> min_depth, max_depth;  // given on the command line
   bool markers = true, measure_rows = true;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -465,10 +488,18 @@ int main(int argc, char** argv) {
       }
       params.backend = *b;
     }
+    else if (a == "--range" && i + 1 < argc) {
+      const std::string name = argv[++i];
+      range = std::find_if(std::begin(kRanges), std::end(kRanges), [&](const ScanRange& k) { return name == k.name; });
+      if (range == std::end(kRanges)) {
+        std::fprintf(stderr, "--range %s: choose close, normal or far\n", name.c_str());
+        return 2;
+      }
+    }
     else if (a == "--exstar-lighting") settings = ScanSettings::exstar_v210();
     else if (a == "--no-markers") markers = false;
-    else if (a == "--min-depth-mm" && i + 1 < argc) params.min_depth_mm = std::strtof(argv[++i], nullptr);
-    else if (a == "--max-depth-mm" && i + 1 < argc) params.max_depth_mm = std::strtof(argv[++i], nullptr);
+    else if (a == "--min-depth-mm" && i + 1 < argc) min_depth = std::strtof(argv[++i], nullptr);
+    else if (a == "--max-depth-mm" && i + 1 < argc) max_depth = std::strtof(argv[++i], nullptr);
     else if (a == "--scale" && i + 1 < argc) params.scale = std::strtod(argv[++i], nullptr);
     else if (a == "--row-offset" && i + 1 < argc) {
       params.row_offset_px = std::strtod(argv[++i], nullptr);
@@ -493,10 +524,16 @@ int main(int argc, char** argv) {
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
                  "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
-                 "       depth: [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--row-offset PX] [--backend B]\n",
+                 "       depth: [--range close|normal|far] [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;
   }
+  if (range) {
+    params.min_depth_mm = range->min_mm;
+    params.max_depth_mm = range->max_mm;
+  }
+  params.min_depth_mm = min_depth.value_or(params.min_depth_mm);
+  params.max_depth_mm = max_depth.value_or(params.max_depth_mm);
   if (!(params.min_depth_mm > 0 && params.max_depth_mm > params.min_depth_mm && params.scale > 0 &&
         params.scale <= 1)) {
     std::fprintf(stderr, "need 0 < --min-depth-mm < --max-depth-mm and 0 < --scale <= 1\n");
@@ -561,7 +598,7 @@ int main(int argc, char** argv) {
   }
   Writer writer(out, *depth, markers);
   if (!raw_dir.empty()) writer.save_raw_to(raw_dir);
-  const int rc = dev ? live(*dev, writer, settings, seconds) : replay(writer, *depth, replay_dir);
+  const int rc = dev ? live(*dev, writer, settings, range, seconds) : replay(writer, *depth, replay_dir);
   writer.finish();
   std::printf("wrote %d frames to %s\n", writer.count(), out.c_str());
   return rc;
