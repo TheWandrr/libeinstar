@@ -7,7 +7,8 @@
 // lighting and 3:1 trigger ratio from a V2.10 unit (ScanSettings::exstar_v210).
 //
 // Depth options (defaults as in DepthParams): --min-depth-mm N, --max-depth-mm N,
-// --scale S, --single-pass (match only at stretch 1) and --backend
+// --scale S, --single-pass (match only at stretch 1), --row-offset PX
+// (DepthParams::row_offset_px, measured on the first frames unless given) and --backend
 // auto|cpu|metal|cuda-sgbm|cuda (MatchBackend; auto is metal on Apple
 // silicon, cuda-sgbm in a build with EINSTAR_WITH_CUDA on an NVIDIA GPU, else
 // cpu, and all three give the same depth; cuda is libSGM, which can lose
@@ -28,6 +29,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -47,6 +49,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "einstar/calibration.hpp"
@@ -68,13 +71,66 @@ struct FrameSet {
   cv::Mat color;
 };
 
+// IR images of the calibration's left and right camera.
+std::pair<cv::Mat, cv::Mat> calibration_pair(const FrameSet& s) {
+  std::pair<cv::Mat, cv::Mat> out;
+  for (unsigned stream = 0; stream < 2; ++stream)
+    (calibration_index_for_stream(stream) == kIrLeftCamera ? out.first : out.second) =
+        to_calibration_orientation(s.ir[stream], stream);
+  return out;
+}
+
+// StereoDepth with the images' row offset measured on the first frames that
+// allow it, or given with --row-offset. Safe to use from several threads.
+class AlignedDepth {
+ public:
+  AlignedDepth(CameraModel model, DepthParams params, bool measure)
+      : model_(std::move(model)), params_(params), settled_(!measure) {
+    depth_ = std::make_shared<StereoDepth>(model_, cv::Size{kWidth, kHeight}, params_);
+  }
+  // For a frame with these images: measures on them first if still needed.
+  std::shared_ptr<const StereoDepth> depth(const cv::Mat& left, const cv::Mat& right) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (settled_) return depth_;
+    if (const auto offset = depth_->measure_row_offset(left, right)) {
+      found_.push_back(*offset);
+      std::vector<double> sorted = found_;
+      std::sort(sorted.begin(), sorted.end());
+      const double median = sorted[sorted.size() / 2];
+      if (std::abs(median - params_.row_offset_px) > 0.05) {
+        params_.row_offset_px = median;
+        depth_ = std::make_shared<StereoDepth>(model_, cv::Size{kWidth, kHeight}, params_);
+      }
+      settled_ = found_.size() >= 5;
+      if (settled_) std::printf("IR images line up with a row offset of %.2f px\n", params_.row_offset_px);
+    }
+    return depth_;
+  }
+  std::shared_ptr<const StereoDepth> depth() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return depth_;
+  }
+  bool settled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return settled_;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  CameraModel model_;
+  DepthParams params_;
+  bool settled_;
+  std::vector<double> found_;
+  std::shared_ptr<const StereoDepth> depth_;
+};
+
 class Writer {
  public:
-  Writer(fs::path dir, const StereoDepth& depth, bool markers)
+  Writer(fs::path dir, AlignedDepth& depth, bool markers)
       : dir_(std::move(dir)), depth_(depth), markers_(markers) {
     // Output is upright: the calibration frame is upside down relative to
     // the scanner's natural orientation, so the principal point mirrors.
-    const cv::Mat& K = depth.color_K();
+    const cv::Mat K = depth.depth()->color_K();
     const double cx = kWidth - 1 - K.at<double>(0, 2), cy = kHeight - 1 - K.at<double>(1, 2);
     std::ofstream f(dir_ / "intrinsics.txt");
     f.precision(9);
@@ -85,15 +141,14 @@ class Writer {
   // Writes frame n and returns its share with depth. Frames may be written
   // from several threads; they appear in the directory in order.
   double write(const FrameSet& s, int n) {
-    cv::Mat left, right;
-    for (unsigned stream = 0; stream < 2; ++stream)
-      (calibration_index_for_stream(stream) == kIrLeftCamera ? left : right) =
-          to_calibration_orientation(s.ir[stream], stream);
+    const auto pair = calibration_pair(s);
+    const cv::Mat &left = pair.first, &right = pair.second;
+    const auto depth = depth_.depth(left, right);
     // The colour image and the markers don't depend on the matching, which
     // takes the longest: do them meanwhile.
     auto rest = std::async(std::launch::async, [&] {
       cv::Mat c;
-      const cv::Mat rgb = depth_.undistort_color(color_in_calibration_orientation(s.color));
+      const cv::Mat rgb = depth->undistort_color(color_in_calibration_orientation(s.color));
       cv::resize(rgb, c, {kWidth / 2, kHeight / 2}, 0, 0, cv::INTER_AREA);
       cv::rotate(c, c, cv::ROTATE_180);
       cv::imwrite(file("c_%05d.png", n).string(), c);
@@ -101,11 +156,11 @@ class Writer {
       // degree turn negates x and y).
       if (markers_) {
         std::ofstream markers(file("m_%05d.txt", n));
-        for (const auto& p : depth_.markers_in_color(left, right))
+        for (const auto& p : depth->markers_in_color(left, right))
           markers << -p.x << ' ' << -p.y << ' ' << p.z << '\n';
       }
     });
-    const cv::Mat depth_mm = depth_.depth_in_color(left, right);
+    const cv::Mat depth_mm = depth->depth_in_color(left, right);
     cv::Mat d16, d;
     depth_mm.convertTo(d16, CV_16U, 10.0);
     cv::resize(d16, d, {kWidth / 2, kHeight / 2}, 0, 0, cv::INTER_NEAREST);
@@ -146,7 +201,7 @@ class Writer {
   std::condition_variable turn_;
   bool stopped_ = false;
   fs::path dir_;
-  const StereoDepth& depth_;
+  AlignedDepth& depth_;
   bool markers_;
   int n_ = 0;
 };
@@ -188,11 +243,24 @@ void process(Writer& writer, const std::function<std::optional<FrameSet>()>& nex
   for (auto& w : workers) w.get();  // rethrows
 }
 
-int replay(Writer& writer, const std::string& dir) {
+int replay(Writer& writer, AlignedDepth& depth, const std::string& dir) {
   std::set<int> ids;
   for (const auto& e : fs::directory_iterator(dir)) {
     int id, cam;
     if (std::sscanf(e.path().filename().c_str(), "frame_%d_cam%d.pgm", &id, &cam) == 2) ids.insert(id);
+  }
+  // Measure the row offset first, so that it is right from the first frame on.
+  for (int id : ids) {
+    if (g_stop || depth.settled()) break;
+    FrameSet s;
+    for (int cam = 0; cam < 2; ++cam) {
+      char name[64];
+      std::snprintf(name, sizeof name, "/frame_%06d_cam%d.pgm", id, cam);
+      s.ir[cam] = cv::imread(dir + name, cv::IMREAD_GRAYSCALE);
+    }
+    if (s.ir[0].empty() || s.ir[1].empty()) continue;
+    const auto [left, right] = calibration_pair(s);
+    depth.depth(left, right);
   }
   cv::Mat last_color;
   auto it = ids.begin();
@@ -316,7 +384,7 @@ int main(int argc, char** argv) {
   int seconds = 0;
   DepthParams params;
   ScanSettings settings;
-  bool markers = true;
+  bool markers = true, measure_rows = true;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--calib" && i + 1 < argc) calib_path = argv[++i];
@@ -335,6 +403,10 @@ int main(int argc, char** argv) {
     else if (a == "--min-depth-mm" && i + 1 < argc) params.min_depth_mm = std::strtof(argv[++i], nullptr);
     else if (a == "--max-depth-mm" && i + 1 < argc) params.max_depth_mm = std::strtof(argv[++i], nullptr);
     else if (a == "--scale" && i + 1 < argc) params.scale = std::strtod(argv[++i], nullptr);
+    else if (a == "--row-offset" && i + 1 < argc) {
+      params.row_offset_px = std::strtod(argv[++i], nullptr);
+      measure_rows = false;
+    }
     else if (a == "--single-pass") params.stretches = {1.0};
     else if (a == "--backend" && i + 1 < argc) {
       const auto b = parse_match_backend(argv[++i]);
@@ -353,7 +425,7 @@ int main(int argc, char** argv) {
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
                  "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--exstar-lighting] [--no-markers] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
-                 "       depth: [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--backend B]\n",
+                 "       depth: [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;
   }
@@ -405,15 +477,15 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  std::unique_ptr<StereoDepth> depth;
+  std::unique_ptr<AlignedDepth> depth;
   try {
-    depth = std::make_unique<StereoDepth>(*model, cv::Size{kWidth, kHeight}, params);
+    depth = std::make_unique<AlignedDepth>(*model, params, measure_rows);
   } catch (const std::invalid_argument& e) {
     std::fprintf(stderr, "depth: %s\n", e.what());
     return 2;
   }
   Writer writer(out, *depth, markers);
-  const int rc = dev ? live(*dev, writer, settings, seconds) : replay(writer, replay_dir);
+  const int rc = dev ? live(*dev, writer, settings, seconds) : replay(writer, *depth, replay_dir);
   writer.finish();
   std::printf("wrote %d frames to %s\n", writer.count(), out.c_str());
   return rc;

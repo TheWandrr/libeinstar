@@ -84,6 +84,11 @@ int main(int argc, char** argv) {
   std::unique_ptr<StereoDepth> matcher;
   try {
     matcher = std::make_unique<StereoDepth>(*calib.model, img[0].size(), params);
+    if (const auto offset = matcher->measure_row_offset(left, right)) {
+      std::printf("IR images line up with a row offset of %.2f px\n", *offset);
+      params.row_offset_px = *offset;
+      matcher = std::make_unique<StereoDepth>(*calib.model, img[0].size(), params);
+    }
   } catch (const std::invalid_argument& e) {
     std::fprintf(stderr, "depth: %s\n", e.what());
     return 2;

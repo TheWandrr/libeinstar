@@ -94,6 +94,13 @@ struct DepthParams {
   // stretch costs one more matching pass (65 -> 131 ms per frame at scale
   // 0.5 on Apple M-series).
   std::vector<double> stretches = {1.0, 0.6};
+  // How many rows the right rectified image lies below the left one, in native
+  // rectified pixels, where the calibration no longer fits the cameras.
+  // Matching searches along rows, so it needs this below ~1 px: one scanner's
+  // stored calibration was about 3 px off (the same all over the image, at every
+  // distance), which left half the depth and ~5x the noise.
+  // StereoDepth::measure_row_offset finds it.
+  double row_offset_px = 0;
   // Metal matched one stretch of a real frame at scale 0.5 in ~35 ms against
   // ~65 ms on the CPU (Apple M5 Pro).
   MatchBackend backend = MatchBackend::Auto;
@@ -125,6 +132,12 @@ class StereoDepth {
   // left and right IR cameras.
   unsigned left_index() const { return left_; }
   unsigned right_index() const { return right_; }
+
+  // The row offset (DepthParams::row_offset_px, this object's included) that
+  // lines the images of a scene up, from patches of the left image found in
+  // the right one. nullopt when too little is found or it does not agree. It
+  // belongs to the scanner, so the median over a few images serves a scan.
+  std::optional<double> measure_row_offset(const cv::Mat& ir_left, const cv::Mat& ir_right) const;
 
   // Rectified, scaled IR pair; inputs must already be ordered left, right.
   void rectify(const cv::Mat& left, const cv::Mat& right, cv::Mat& left_rect, cv::Mat& right_rect) const;

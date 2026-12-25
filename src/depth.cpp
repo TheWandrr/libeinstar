@@ -203,6 +203,7 @@ StereoDepth::StereoDepth(const CameraModel& model, cv::Size size, DepthParams pa
   P1.at<double>(0, 2) = -view_l.x;
   P2.at<double>(0, 2) = -view_r.x;
   P1.at<double>(1, 2) = P2.at<double>(1, 2) = -top;
+  P2.at<double>(1, 2) -= params.row_offset_px;
   P2.at<double>(0, 3) = -f * baseline_mm_;
   K_l_ = camera_matrix(l), D_l_ = distortion_coeffs(l), R1_ = R1.clone(), P1_ = P1.clone();
   K_r_ = camera_matrix(r), D_r_ = distortion_coeffs(r), R2_ = R2.clone(), P2_ = P2.clone();
@@ -253,6 +254,59 @@ StereoDepth::StereoDepth(const CameraModel& model, cv::Size size, DepthParams pa
 void StereoDepth::rectify(const cv::Mat& left, const cv::Mat& right, cv::Mat& lr, cv::Mat& rr) const {
   cv::remap(left, lr, map_l1_, map_l2_, cv::INTER_LINEAR);
   cv::remap(right, rr, map_r1_, map_r2_, cv::INTER_LINEAR);
+}
+
+std::optional<double> StereoDepth::measure_row_offset(const cv::Mat& ir_left, const cv::Mat& ir_right) const {
+  constexpr int kHalf = 10, kStep = 24;        // patches of 21 x 21 scaled pixels, on a grid
+  constexpr double kMinContrast = 4;           // grey levels
+  constexpr double kMinScore = 0.8;            // correlation of a match
+  constexpr double kMaxOffset = 12;            // native pixels
+  constexpr std::size_t kMinFound = 30;
+  constexpr double kStretches[] = {1.0, 0.8, 0.64};  // of the right image, for slanted surfaces
+  cv::Mat l, r;
+  rectify(left_ == kIrLeftCamera ? ir_left : ir_right, left_ == kIrLeftCamera ? ir_right : ir_left, l, r);
+  const int reach = static_cast<int>(std::ceil(kMaxOffset * params_.scale)) + 1;
+  std::vector<cv::Mat> stretched;
+  for (const double k : kStretches)
+    cv::resize(r, stretched.emplace_back(), {static_cast<int>(std::lround(r.cols * k)), r.rows}, 0, 0, cv::INTER_AREA);
+  std::vector<cv::Point> at;
+  for (int v = kHalf + reach; v < l.rows - kHalf - reach; v += kStep)
+    for (int u = kHalf; u < l.cols - kHalf; u += kStep)
+      if (mask_l_.at<std::uint8_t>(v, u)) at.emplace_back(u, v);
+  std::vector<double> offsets(at.size(), std::numeric_limits<double>::quiet_NaN());
+  cv::parallel_for_({0, static_cast<int>(at.size())}, [&](const cv::Range& range) {
+    for (int i = range.start; i < range.end; ++i) {
+      const auto [u, v] = at[i];
+      const cv::Mat patch = l(cv::Rect(u - kHalf, v - kHalf, 2 * kHalf + 1, 2 * kHalf + 1));
+      cv::Scalar mean, dev;
+      cv::meanStdDev(patch, mean, dev);
+      if (dev[0] < kMinContrast) continue;
+      double found = kMinScore;
+      for (std::size_t s = 0; s < stretched.size(); ++s) {
+        const double k = kStretches[s];
+        const int u0 = std::max(0, static_cast<int>(k * (u - min_disp_ - num_disp_)) - kHalf);
+        const int u1 = std::min(stretched[s].cols, static_cast<int>(k * (u - min_disp_)) + kHalf + 1);
+        if (u1 - u0 < 2 * kHalf + 1) continue;
+        cv::Mat score;
+        cv::matchTemplate(stretched[s](cv::Rect(u0, v - kHalf - reach, u1 - u0, 2 * (kHalf + reach) + 1)), patch, score,
+                          cv::TM_CCOEFF_NORMED);
+        double best = 0;
+        cv::Point p;
+        cv::minMaxLoc(score, nullptr, &best, nullptr, &p);
+        if (best < found || p.y == 0 || p.y == score.rows - 1) continue;
+        found = best;
+        const double a = score.at<float>(p.y - 1, p.x), b = score.at<float>(p.y + 1, p.x);
+        offsets[i] = p.y - reach + 0.5 * (a - b) / std::min(a - 2 * best + b, -1e-6);
+      }
+    }
+  });
+  offsets.erase(std::remove_if(offsets.begin(), offsets.end(), [](double x) { return std::isnan(x); }), offsets.end());
+  if (offsets.size() < kMinFound) return std::nullopt;
+  std::nth_element(offsets.begin(), offsets.begin() + offsets.size() / 2, offsets.end());
+  const double median = offsets[offsets.size() / 2];
+  const auto agree = std::count_if(offsets.begin(), offsets.end(), [&](double x) { return std::abs(x - median) < 0.5; });
+  if (agree < static_cast<std::ptrdiff_t>(offsets.size() * 6 / 10)) return std::nullopt;
+  return params_.row_offset_px + median / params_.scale;
 }
 
 cv::Mat StereoDepth::disparity(const cv::Mat& lr, const cv::Mat& rr) const {

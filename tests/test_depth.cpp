@@ -262,6 +262,38 @@ int main() {
   if (coverage < 0.8) { std::printf("FAIL coverage\n"); ++failures; }
   if (std::abs(median - z) > 1.0) { std::printf("FAIL depth\n"); ++failures; }
 
+  // Images whose rows do not line up as the calibration says: measured from
+  // the images, and matched as well as before once corrected.
+  {
+    cv::Mat shifted, noise(left.size(), CV_8U);
+    cv::warpAffine(right, shifted, cv::Matx23d(1, 0, 0, 0, 1, 3), right.size(), cv::INTER_LINEAR, cv::BORDER_REFLECT);
+    cv::randu(noise, 0, 255);
+    const auto none = sd.measure_row_offset(left, right), three = sd.measure_row_offset(left, shifted);
+    std::printf("row offset: %.3f px (expected 0), %.3f px (expected 3)\n", none.value_or(99), three.value_or(99));
+    if (std::abs(none.value_or(99)) > 0.1 || std::abs(three.value_or(99) - 3) > 0.1) {
+      std::printf("FAIL row offset\n");
+      ++failures;
+    }
+    if (sd.measure_row_offset(left, noise)) { std::printf("FAIL row offset of unrelated images\n"); ++failures; }
+    DepthParams p;
+    p.row_offset_px = three.value_or(0);
+    const StereoDepth corrected(m, {W, H}, p);
+    if (std::abs(corrected.measure_row_offset(left, shifted).value_or(99) - 3) > 0.1) {
+      std::printf("FAIL row offset measured with a correction\n");
+      ++failures;
+    }
+    const cv::Mat d = corrected.depth_in_color(left, shifted);
+    std::vector<float> got;
+    for (int v = H / 4; v < 3 * H / 4; ++v)
+      for (int u = u0; u < u1; ++u)
+        if (float x = d.at<float>(v, u); x > 0) got.push_back(x);
+    std::nth_element(got.begin(), got.begin() + got.size() / 2, got.end());
+    if (got.size() < 0.98 * vals.size() || std::abs(got[got.size() / 2] - median) > 0.1) {
+      std::printf("FAIL depth with a row offset\n");
+      ++failures;
+    }
+  }
+
   // A plane slanted ~50 deg looks much wider in the right view than in the
   // left; the stretched matching pass recovers most of what plain matching
   // misses.
