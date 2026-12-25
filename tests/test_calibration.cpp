@@ -68,6 +68,21 @@ TEST(synthetic_model_parses_and_relative_poses_compose) {
   CHECK(m.tail_sizes[0] == 640 && m.tail_sizes[3] == 256);
 }
 
+TEST(written_model_reads_back_the_same) {
+  const auto bytes = synthetic_model({rot_y(0.1), {-6, 13, 186}}, {rot_y(-0.2), {59, 13, 200}}, {rot_y(0.05), {-25, 13, 193}});
+  const auto r = parse_camera_model(bytes);
+  if (!r.model) return;
+  CameraModel m = *r.model;
+  m.cameras[1].intrinsics.cx += 0.25;
+  const auto back = parse_camera_model(camera_model_bytes(m));
+  CHECK(back.model.has_value());
+  if (!back.model) return;
+  CHECK(back.model->cameras[1].intrinsics.cx == m.cameras[1].intrinsics.cx);
+  CHECK(back.model->cameras[2].intrinsics.distortion == m.cameras[2].intrinsics.distortion);
+  CHECK(back.model->pair_translation == m.pair_translation && back.model->tail_sizes == m.tail_sizes);
+  check_pose_near(back.model->relative(1, 2), m.relative(1, 2), 0);
+}
+
 TEST(wrong_size_and_non_rotation_are_rejected) {
   std::vector<std::uint8_t> small(100, 0);
   CHECK(parse_camera_model(small).error == CalibrationError::WrongSize);

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "einstar/span.hpp"
 
@@ -89,6 +90,9 @@ struct CalibrationResult {
 
 CalibrationResult parse_camera_model(ByteView bytes);
 CalibrationResult load_camera_model(const std::string& path);
+// The same format, for a calibration made here; EXStar has not been tried on
+// it. The fields between header and tail that nobody has identified are 0.
+std::vector<std::uint8_t> camera_model_bytes(const CameraModel& model);
 
 // EXStar's per-scanner calibration cache: TexCCF.txt, LeftCCF.txt and
 // RightCCF.txt (binary float64 despite the name), typically in

@@ -167,6 +167,33 @@ CalibrationResult parse_camera_model(ByteView b) {
   return {m, std::nullopt};
 }
 
+std::vector<std::uint8_t> camera_model_bytes(const CameraModel& m) {
+  std::vector<std::uint8_t> b(kCameraModelFileSize, 0);
+  const auto put = [&](std::size_t index, double d) {
+    std::uint64_t bits;
+    std::memcpy(&bits, &d, sizeof bits);
+    for (std::size_t i = 0; i < 8; ++i) b[index * 8 + i] = static_cast<std::uint8_t>(bits >> (8 * i));
+  };
+  for (std::size_t i = 0; i < 4; ++i) put(i, m.header[i]);
+  for (std::size_t c = 0; c < 3; ++c) {
+    const auto& k = m.cameras[c];
+    const std::size_t o = kCameraOffsets[c];
+    put(o, k.intrinsics.fx);
+    put(o + 1, k.intrinsics.fy);
+    put(o + 2, k.intrinsics.cx);
+    put(o + 3, k.intrinsics.cy);
+    for (std::size_t i = 0; i < 6; ++i) put(o + 4 + i, k.intrinsics.distortion[i]);
+    for (std::size_t i = 0; i < 9; ++i) put(o + 10 + i, k.world_to_camera.R[i]);
+    for (std::size_t i = 0; i < 3; ++i) put(o + 19 + i, k.world_to_camera.T[i]);
+  }
+  for (std::size_t i = 0; i < 9; ++i) put(kPairOffset + i, m.pair_rotation_raw[i]);
+  for (std::size_t i = 0; i < 3; ++i) put(kPairOffset + 9 + i, m.pair_translation[i]);
+  for (std::size_t i = 0; i < 4; ++i)
+    for (std::size_t k = 0; k < 4; ++k)
+      b[b.size() - 16 + 4 * i + k] = static_cast<std::uint8_t>(static_cast<std::uint32_t>(m.tail_sizes[i]) >> (8 * k));
+  return b;
+}
+
 CalibrationResult load_camera_model(const std::string& path) {
   return parse_camera_model(read_file(path));
 }

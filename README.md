@@ -49,6 +49,9 @@ or run `scripts/einstar-bringup.sh build`.
 - `einstar-rgbd DIR` scans and writes registered depth + colour frames;
   `tools/einstar_fusion.py DIR --follow` fuses them into a mesh while you
   scan (see [object scanning](docs/HARDWARE_BRINGUP.md#scanning-objects-with-open3d)).
+- `einstar-calibrate OUT.data_cm` recalibrates the cameras with SHINING's dot
+  board: a window (and the scanner's lamp) shows which of 15 views to take.
+  Use the result with `--calib`; nothing is written to the scanner.
 
 ## Safety
 
