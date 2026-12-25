@@ -1,7 +1,7 @@
 // Writes RGB-D frames for reconstruction tools such as tools/einstar_fusion.py.
 //
 //   einstar-rgbd OUT_DIR [--calib FILE] [--seconds N]        live from the scanner
-//   einstar-rgbd OUT_DIR --calib FILE --replay FRAME_DIR     einstar-probe / EINSTAR_RECORD_DIR captures
+//   einstar-rgbd OUT_DIR --calib FILE --replay FRAME_DIR     einstar-probe / EINSTAR_RECORD_DIR / --save-raw captures
 //
 // Live scans use ScanSettings' defaults, or with --exstar-lighting EXStar's
 // lighting and 3:1 trigger ratio from a V2.10 unit (ScanSettings::exstar_v210).
@@ -26,7 +26,8 @@
 // while scanning (the depth image is renamed into place last), so a reader
 // can follow the directory. Live mode reads the calibration from the scanner
 // unless --calib is given, keeps the IR exposure steady with AutoExposure and
-// runs until Ctrl-C or --seconds.
+// runs until Ctrl-C or --seconds. --save-raw DIR also keeps the camera images
+// behind each frame (4 MB each), to make the depth again later with --replay.
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -142,9 +143,13 @@ class Writer {
       << (cy + 0.5) / 2 - 0.5 << ' ' << kWidth / 2 << ' ' << kHeight / 2 << '\n';
   }
 
+  // Also keep the camera images of every frame, in the format of --replay.
+  void save_raw_to(fs::path dir) { raw_dir_ = std::move(dir); }
+
   // Writes frame n and returns its share with depth. Frames may be written
   // from several threads; they appear in the directory in order.
   double write(const FrameSet& s, int n) {
+    if (!raw_dir_.empty()) save_raw(s, n);
     const auto pair = calibration_pair(s);
     const cv::Mat &left = pair.first, &right = pair.second;
     const auto depth = depth_.depth(left, right);
@@ -201,10 +206,22 @@ class Writer {
     return dir_ / name;
   }
 
+  void save_raw(const FrameSet& s, int n) {
+    for (int cam = 0; cam < 3 && !raw_failed_; ++cam) {
+      char name[64];
+      std::snprintf(name, sizeof name, "frame_%06d_cam%d.pgm", n, cam);
+      const fs::path path = raw_dir_ / name;
+      if (!cv::imwrite(path.string(), cam < 2 ? s.ir[cam] : s.color))
+        if (!raw_failed_.exchange(true))
+          std::fprintf(stderr, "cannot write %s: no longer saving camera images\n", path.c_str());
+    }
+  }
+
   mutable std::mutex mutex_;
   std::condition_variable turn_;
   bool stopped_ = false;
-  fs::path dir_;
+  fs::path dir_, raw_dir_;
+  std::atomic<bool> raw_failed_{false};
   AlignedDepth& depth_;
   bool markers_;
   int n_ = 0;
@@ -384,7 +401,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, int seconds)
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string out, calib_path, replay_dir;
+  std::string out, calib_path, replay_dir, raw_dir;
   int seconds = 0;
   DepthParams params;
   ScanSettings settings;
@@ -393,6 +410,7 @@ int main(int argc, char** argv) {
     const std::string a = argv[i];
     if (a == "--calib" && i + 1 < argc) calib_path = argv[++i];
     else if (a == "--replay" && i + 1 < argc) replay_dir = argv[++i];
+    else if (a == "--save-raw" && i + 1 < argc) raw_dir = argv[++i];
     else if (a == "--seconds" && i + 1 < argc) seconds = std::atoi(argv[++i]);
     else if (a == "--backend" && i + 1 < argc) {
       const auto b = parse_match_backend(argv[++i]);
@@ -429,7 +447,7 @@ int main(int argc, char** argv) {
   }
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
-                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--exstar-lighting] [--no-markers] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
+                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
                  "       depth: [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;
@@ -482,6 +500,13 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  if (!raw_dir.empty()) {
+    fs::create_directories(raw_dir, ec);
+    if (!fs::is_directory(raw_dir) || !fs::is_empty(raw_dir)) {
+      std::fprintf(stderr, "--save-raw %s: not an empty directory\n", raw_dir.c_str());
+      return 1;
+    }
+  }
   std::unique_ptr<AlignedDepth> depth;
   try {
     depth = std::make_unique<AlignedDepth>(*model, params, measure_rows);
@@ -490,6 +515,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   Writer writer(out, *depth, markers);
+  if (!raw_dir.empty()) writer.save_raw_to(raw_dir);
   const int rc = dev ? live(*dev, writer, settings, seconds) : replay(writer, *depth, replay_dir);
   writer.finish();
   std::printf("wrote %d frames to %s\n", writer.count(), out.c_str());
