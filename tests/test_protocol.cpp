@@ -187,6 +187,17 @@ TEST(auto_exposure_pair_follows_the_brighter_view) {
   CHECK(ae.update(dim, dim, 1000) == 1211u);           // both dim: lengthen
 }
 
+TEST(auto_exposure_for_dark_and_for_shiny_things) {
+  // A dark object that fills 85 % of the picture, and white paper around it.
+  std::vector<std::uint8_t> image(10000, 60);
+  for (std::size_t i = 0; i < image.size(); i += 7) image[i] = 220;
+  const AutoExposure normal(*exposure_for("normal")), bright(*exposure_for("bright")), dim(*exposure_for("dim"));
+  CHECK(!normal.update(image, 1000).has_value());
+  CHECK(bright.update(image, 1000) == 1250u);  // for the object, whatever the paper does
+  CHECK(dim.update(image, 1000) == 769u);
+  CHECK(!exposure_for("purple").has_value());
+}
+
 // Closed loop on a scanned object against a dark background, with a new
 // exposure only visible after a delay (as on hardware): the exposure must
 // settle and then stop changing, since every change blinks the light.

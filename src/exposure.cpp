@@ -6,6 +6,22 @@
 
 namespace einstar {
 
+std::optional<AutoExposureParams> exposure_for(std::string_view light) {
+  AutoExposureParams p;
+  if (light == "normal") return p;
+  if (light == "bright") {
+    p.percentile = 0.80;  // a fifth of the picture may be brighter
+    return p;
+  }
+  if (light == "dim") {
+    p.target = 130;
+    p.band_low = 115;
+    p.band_high = 145;
+    return p;
+  }
+  return std::nullopt;
+}
+
 std::uint32_t AutoExposure::wanted(ByteView image, std::uint32_t current_us) const {
   if (image.empty() || p_.sample_step == 0) return current_us;
   std::array<std::size_t, 256> histogram{};

@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 #include "einstar/span.hpp"
 
@@ -34,6 +35,11 @@ struct AutoExposureParams {
   std::uint32_t max_us = 6000;
   std::size_t sample_step = 31;  // sample every Nth pixel
 };
+
+// The parameters for a scene by name: "normal"; "bright" for dark things among light
+// ones, which may then be too bright; "dim" for gloss and metal, whose glints are too
+// bright otherwise. Nothing for another name.
+std::optional<AutoExposureParams> exposure_for(std::string_view light);
 
 class AutoExposure {
  public:

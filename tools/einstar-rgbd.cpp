@@ -11,6 +11,10 @@
 // Depth inside is as with the default range, but found faster, as there is
 // less to search. tools/einstar_fusion.py needs a --max-depth-mm to match.
 //
+// --light dim|normal|bright sets how bright the exposure control makes the
+// picture for depth: bright for dark things among light ones, dim for gloss and
+// metal (exposure_for).
+//
 // Depth options (defaults as in DepthParams): --min-depth-mm N, --max-depth-mm N,
 // --scale S, --single-pass (match only at stretch 1), --refine
 // (DepthParams::refine), --row-offset PX
@@ -544,7 +548,7 @@ class Pace {
   std::chrono::steady_clock::time_point told_{};
 };
 
-int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRange* range, int seconds,
+int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoExposureParams& light, const ScanRange* range, int seconds,
          const fs::path& dir, bool with_buttons) {
   std::mutex m;
   std::condition_variable ready_cv;
@@ -607,7 +611,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const ScanRa
     stop();
     return 1;
   }
-  const AutoExposure ae;
+  const AutoExposure ae(light);
   std::atomic<std::uint32_t> exposure{settings.ir_exposure_us};
   std::optional<ButtonWatch> buttons;
   if (with_buttons) buttons.emplace(dev, dir);
@@ -665,6 +669,7 @@ int main(int argc, char** argv) {
   int seconds = 0;
   DepthParams params;
   ScanSettings settings;
+  AutoExposureParams light;
   const ScanRange* range = nullptr;
   std::optional<float> min_depth, max_depth;  // given on the command line
   bool markers = true, measure_rows = true, buttons = false;
@@ -690,6 +695,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--range %s: choose close, normal or far\n", name.c_str());
         return 2;
       }
+    }
+    else if (a == "--light" && i + 1 < argc) {
+      const auto p = exposure_for(argv[++i]);
+      if (!p) {
+        std::fprintf(stderr, "--light %s: choose dim, normal or bright\n", argv[i]);
+        return 2;
+      }
+      light = *p;
     }
     else if (a == "--exstar-lighting") settings = ScanSettings::exstar_v210();
     else if (a == "--no-markers") markers = false;
@@ -720,7 +733,7 @@ int main(int argc, char** argv) {
   }
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
-                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] [--natural-colours] [--buttons] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
+                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] [--natural-colours] [--buttons] [--light dim|normal|bright] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
                  "       depth: [--range close|normal|far] [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;
@@ -805,7 +818,7 @@ int main(int argc, char** argv) {
   Writer writer(out, *depth, colors, markers);
   if (!raw_dir.empty()) writer.save_raw_to(raw_dir);
   if (dev) writer.show_light();
-  const int rc = dev ? live(*dev, writer, settings, range, seconds, out, buttons) : replay(writer, *depth, replay_dir);
+  const int rc = dev ? live(*dev, writer, settings, light, range, seconds, out, buttons) : replay(writer, *depth, replay_dir);
   writer.finish();
   std::printf("wrote %d frames to %s\n", writer.count(), out.c_str());
   return rc;
