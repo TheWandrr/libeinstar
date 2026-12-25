@@ -58,6 +58,9 @@ std::string product_string(libusb_device* dev, const libusb_device_descriptor& d
   return n > 0 ? std::string(reinterpret_cast<char*>(buf), static_cast<std::size_t>(n)) : std::string{};
 }
 
+// Replies to earlier commands read past while waiting for the current one's.
+constexpr int kMaxStaleReplies = 8;
+
 // The Einstar's USB product string is "SHINING-CAM" (observed); EXStar's
 // "EINSCAN10" check applies to the name returned by the device protocol.
 bool looks_like_einstar(const std::string& s) {
@@ -236,15 +239,24 @@ Result<std::vector<std::uint8_t>> Device::transact(Command c, ByteView payload) 
     std::size_t got = 0;
     int rc = transport_->interrupt_transfer(kEpCommandOut, wire.data(), wire.size(), got, options_.timeout_ms);
     if (rc == kTransferOk) {
-      std::vector<std::uint8_t> reply(1024, 0);
-      rc = transport_->interrupt_transfer(kEpCommandIn, reply.data(), reply.size(), got, options_.timeout_ms);
-      if (rc == kTransferOk) {
+      // A reply with another id belongs to an earlier command that was given
+      // up on. Read past it: sending again instead would leave every later
+      // command reading its predecessor's reply.
+      bool stale = false;
+      for (int read = 0; read < kMaxStaleReplies; ++read) {
+        std::vector<std::uint8_t> reply(1024, 0);
+        rc = transport_->interrupt_transfer(kEpCommandIn, reply.data(), reply.size(), got, options_.timeout_ms);
+        if (rc != kTransferOk) {
+          if (!stale) last = transfer_error("command reply", rc);
+          break;
+        }
         reply.resize(got);
         if (options_.mask_commands) mask_decode(reply);
-        if (auto err = validate_reply(*req, reply); !err) return reply;
-        else last = {ErrorCode::BadReply, to_string(*err)};
-      } else {
-        last = transfer_error("command reply", rc);
+        const auto err = validate_reply(*req, reply);
+        if (!err) return reply;
+        last = {ErrorCode::BadReply, to_string(*err)};
+        stale = *err == ReplyError::IdMismatch;
+        if (!stale) break;
       }
     } else {
       last = transfer_error("command send", rc);

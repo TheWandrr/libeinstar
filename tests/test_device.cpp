@@ -103,6 +103,26 @@ TEST(device_retries_bad_replies_up_to_five_times) {
   CHECK(bad.scanner->received().size() == 1 + 5);
 }
 
+// A reply that arrives after the host gave up on it must not be taken for
+// the next command's: every later command would then read its predecessor's.
+TEST(device_recovers_from_late_replies) {
+  OpenOptions options;
+  options.allow_writes = true;
+  auto o = open_fake(options);
+  if (!o.device) return;
+  for (int late : {1, 3}) {
+    o.scanner->late_replies = late;
+    CHECK(o.device->set_exposure_us(0, 3000).ok());
+    CHECK(o.device->set_exposure_us(1, 2000).ok());
+    auto left = o.device->exposure_us(1);
+    CHECK(left.ok() && left.value() == 2000);
+    // Back in step: one command, one request.
+    const auto before = o.scanner->received().size();
+    CHECK(o.device->stop_scanning().ok());
+    CHECK(o.scanner->received().size() == before + 2);
+  }
+}
+
 TEST(device_mask_option_matches_a_masking_scanner) {
   OpenOptions masked;
   masked.mask_commands = true;
