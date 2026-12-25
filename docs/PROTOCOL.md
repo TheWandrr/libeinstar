@@ -273,9 +273,11 @@ with one source at a time.
 - **System 0x07: status [der, obs].** Not in the tables above.
   - EXStar polls it continuously as its connection check, so it is read-only.
   - Wire size is 50 bytes.
-  - Reply bytes 9..11 are `BUTTON0..2`.
+  - Reply bytes 9..11 are `BUTTON0..2`: the - button, START/STOP and the + button [obs].
+    - 1 = short press, 2 = double press, 3 = held (START/STOP). Holding + gave 3, then 2 on release.
+    - Each press is reported in one reply only. Presses made while nothing polls are kept and reported later.
   - Bytes 12..13 are the board temperature and bytes 14..15 the IR temperature, each BE16 / 100 = °C.
-  - EXStar decodes the temperatures only when a per-device feature flag is set. On this V2.10 unit they read 0 and 1, and the buttons read 0.
+  - EXStar decodes the temperatures only when a per-device feature flag is set. On this V2.10 unit they read 0 and 1.
 - **CCF key [der, obs].** The key is per scanner and stored in the data itself.
   - Each IR slot carries 64 int32 words after its 33 float64 fields.
   - The left and right words are combined with a fixed sign pattern.
