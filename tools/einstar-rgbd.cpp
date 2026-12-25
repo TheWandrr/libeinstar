@@ -148,28 +148,36 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, int seconds)
   std::map<std::uint32_t, FrameSet> pending;
   std::deque<FrameSet> ready;
   cv::Mat last_color;
+  std::uint32_t current = 0;  // set of the latest image
   int discard = 2;  // the first sets after the trigger starts are overexposed (as in CameraEinstar)
   auto s = dev.start_stream([&](Frame&& f) {
     const auto cam = f.info.camera_index();
     if (!cam) return;
     cv::Mat img = cv::Mat(kHeight, kWidth, CV_8UC1, f.data.data()).clone();
     std::lock_guard<std::mutex> lock(m);
-    if (*cam == 2) {
-      last_color = img;
-      return;
-    }
-    FrameSet& g = pending[f.info.frame_id];
-    g.ir[*cam] = img;
-    if (!g.ir[0].empty() && !g.ir[1].empty()) {
-      g.color = last_color;
+    const auto finish = [&](std::uint32_t id, const cv::Mat& color) {
+      const auto it = pending.find(id);
+      if (it == pending.end() || it->second.ir[0].empty() || it->second.ir[1].empty()) return;
+      it->second.color = color;
       if (discard > 0) --discard;
-      else if (!g.color.empty()) {
-        ready.push_back(std::move(g));
+      else if (!color.empty()) {
+        ready.push_back(std::move(it->second));
         if (ready.size() > 2) ready.pop_front();  // keep latency low
         ready_cv.notify_one();
       }
-      pending.erase(f.info.frame_id);
+      pending.erase(it);
+    };
+    // A set's colour image arrives after its IR pair. With fewer colour than
+    // IR triggers some sets have none: they get the latest one once the next
+    // set starts.
+    if (f.info.frame_id != current) finish(current, last_color);
+    current = f.info.frame_id;
+    if (*cam == 2) {
+      last_color = img;
+      finish(current, img);
+      return;
     }
+    pending[current].ir[*cam] = img;
     while (pending.size() > 8) pending.erase(pending.begin());
   }, static_cast<std::size_t>(kWidth) * kHeight);
   if (!s) {
