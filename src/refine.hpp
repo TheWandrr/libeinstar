@@ -10,6 +10,10 @@ namespace einstar::detail {
 // Refines disparity `disp` (CV_32F, u - ur in its own pixels; invalid is
 // -infinity) in place on full-resolution rectified images (CV_8U). Matches
 // that do not fit there become invalid.
-void refine_disparity(const cv::Mat& left, const cv::Mat& right, cv::Mat& disp, const RefineConfig& config);
+//
+// With gpu, on an NVIDIA GPU, with the same result; throws std::runtime_error
+// if that fails, leaving disp as it was.
+void refine_disparity(const cv::Mat& left, const cv::Mat& right, cv::Mat& disp, const RefineConfig& config,
+                      bool gpu = false);
 
 }  // namespace einstar::detail

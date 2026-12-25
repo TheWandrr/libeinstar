@@ -368,7 +368,17 @@ cv::Mat StereoDepth::depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_ri
     cv::remap(r, rr, full_r1_, full_r2_, cv::INTER_LINEAR);
     detail::RefineConfig config;
     config.native = 1 / params_.scale;
-    detail::refine_disparity(lr, rr, disp, config);
+    // On the GPU where there is one, with the same result.
+    static std::atomic<bool> gpu_failed{false};
+    const bool gpu = !gpu_failed && params_.backend != MatchBackend::Cpu && backend_available(MatchBackend::CudaSgbm);
+    try {
+      detail::refine_disparity(lr, rr, disp, config, gpu);
+    } catch (const std::runtime_error& e) {
+      if (!gpu) throw;
+      std::fprintf(stderr, "einstar: GPU refinement failed, using the CPU: %s\n", e.what());
+      gpu_failed = true;
+      detail::refine_disparity(lr, rr, disp, config);
+    }
   }
 
   cv::Mat depth(size_, CV_32F, cv::Scalar(0));

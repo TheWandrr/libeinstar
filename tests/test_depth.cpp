@@ -289,6 +289,19 @@ int main() {
     std::printf("refinement: median |error| %.3f mm, %.3f mm without; coverage %.1f%%, %.1f%% without\n", err1, err0,
                 cov1 * 100, cov0 * 100);
     if (err1 > 0.5 * err0 || cov1 < cov0 - 0.05) { std::printf("FAIL refinement\n"); ++failures; }
+    if (backend_available(MatchBackend::CudaSgbm)) {
+      cv::Mat lr, rr;
+      sd.rectify(sl, sr, lr, rr);
+      const cv::Mat found = sd.disparity(lr, rr);
+      cv::Mat fl, fr, cpu = found.clone(), gpu = found.clone();
+      cv::resize(lr, fl, {}, 2, 2, cv::INTER_CUBIC);
+      cv::resize(rr, fr, {}, 2, 2, cv::INTER_CUBIC);
+      detail::refine_disparity(fl, fr, cpu, {});
+      detail::refine_disparity(fl, fr, gpu, {}, true);
+      const int kept = cv::countNonZero(cpu > 0), differ = cv::countNonZero(cpu != gpu);
+      std::printf("refinement on the GPU: %d of %d matches differ from the CPU's\n", differ, kept);
+      if (kept < 10000 || differ > 0) { std::printf("FAIL refinement on the GPU\n"); ++failures; }
+    }
     cv::Mat wrong(H, W, CV_8U), disp(H / 2, W / 2, CV_32F, cv::Scalar(20));
     cv::randu(wrong, 0, 255);
     detail::refine_disparity(left, wrong, disp, {});
