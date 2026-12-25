@@ -410,10 +410,11 @@ cv::Mat StereoDepth::depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_ri
         seen.at<cv::Vec3f>(v, u) = cv::Vec3d(fx * q[0] / q[2] + ccx, fy * q[1] / q[2] + ccy, 1 / q[2]);
       }
   });
-  // Each covers ~fx/f_ colour pixels. Give the pixels around it the depth of
-  // the surface there, not at the match, which on a tilted surface differs by
-  // more than the matching's error, and average the matches that cover a
-  // pixel, by closeness. The nearest surface wins.
+  // Each covers the colour pixels up to its neighbours: ~fx/f_ of them, more
+  // where the surface faces the colour camera more than the left one. Give
+  // those pixels the depth of the surface there, not at the match, which on a
+  // tilted surface differs by more than the matching's error, and average the
+  // matches that cover a pixel, by closeness. The nearest surface wins.
   const float reach = std::max(1.f, static_cast<float>(fx / f_));
   cv::Mat sum(size_, CV_32FC2, cv::Scalar(0, 0));  // of weight * inverse depth, and of weights
   const auto splat = [&](auto&& at_pixel) {
@@ -421,26 +422,45 @@ cv::Mat StereoDepth::depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_ri
       for (int u = 0; u < seen.cols; ++u) {
         const cv::Vec3f& p = seen.at<cv::Vec3f>(v, u);
         if (p[2] == 0) continue;
-        // The surface's slope from the neighbours on it, else none.
+        // The step to the next match on the surface, else none.
         const auto step = [&](int dv, int du) {
-          const int va = v - dv, ua = u - du, vb = v + dv, ub = u + du;
-          if (va < 0 || ua < 0 || vb >= seen.rows || ub >= seen.cols) return cv::Vec3f();
-          const cv::Vec3f &a = seen.at<cv::Vec3f>(va, ua), &b = seen.at<cv::Vec3f>(vb, ub);
-          const bool same = a[2] > 0 && b[2] > 0 && std::abs(a[2] + b[2] - 2 * p[2]) < 0.01f * p[2];
-          return same ? b - a : cv::Vec3f();
+          const auto match = [&](int y, int x) {
+            return y < 0 || x < 0 || y >= seen.rows || x >= seen.cols ? cv::Vec3f() : seen.at<cv::Vec3f>(y, x);
+          };
+          const cv::Vec3f a = match(v - dv, u - du), b = match(v + dv, u + du);
+          if (a[2] > 0 && b[2] > 0 && std::abs(a[2] + b[2] - 2 * p[2]) < 0.01f * p[2]) return (b - a) * 0.5f;
+          // Next to a gap or an edge: the side that goes on.
+          const bool on_a = a[2] > 0 && std::abs(a[2] - p[2]) < 0.01f * p[2];
+          const bool on_b = b[2] > 0 && std::abs(b[2] - p[2]) < 0.01f * p[2];
+          if (on_a == on_b) return cv::Vec3f();
+          return on_a ? p - a : b - p;
         };
         const cv::Vec3f a = step(0, 1), b = step(1, 0);
         const float det = a[0] * b[1] - a[1] * b[0];
         const float gx = det != 0 ? (a[2] * b[1] - b[2] * a[1]) / det : 0;
         const float gy = det != 0 ? (b[2] * a[0] - a[2] * b[0]) / det : 0;
-        const int x0 = std::max(0, static_cast<int>(std::ceil(p[0] - reach)));
-        const int y0 = std::max(0, static_cast<int>(std::ceil(p[1] - reach)));
-        const int x1 = std::min(size_.width - 1, static_cast<int>(std::floor(p[0] + reach)));
-        const int y1 = std::min(size_.height - 1, static_cast<int>(std::floor(p[1] + reach)));
+        // Its sides, at least `reach` long. A surface seen nearly edge-on by
+        // the left camera is not spread out without limit.
+        cv::Vec2f e(a[0], a[1]), f(b[0], b[1]);
+        const float el = std::hypot(e[0], e[1]), fl = std::hypot(f[0], f[1]);
+        e = el > 0 && el < 4 * reach ? e * (std::max(el, reach) / el) : cv::Vec2f(reach, 0);
+        f = fl > 0 && fl < 4 * reach ? f * (std::max(fl, reach) / fl) : cv::Vec2f(0, reach);
+        float area = e[0] * f[1] - e[1] * f[0];
+        if (area < 0.5f * reach * reach) {
+          e = {reach, 0};
+          f = {0, reach};
+          area = reach * reach;
+        }
+        const float wide = std::abs(e[0]) + std::abs(f[0]), high = std::abs(e[1]) + std::abs(f[1]);
+        const int x0 = std::max(0, static_cast<int>(std::ceil(p[0] - wide)));
+        const int y0 = std::max(0, static_cast<int>(std::ceil(p[1] - high)));
+        const int x1 = std::min(size_.width - 1, static_cast<int>(std::floor(p[0] + wide)));
+        const int y1 = std::min(size_.height - 1, static_cast<int>(std::floor(p[1] + high)));
         for (int y = y0; y <= y1; ++y)
           for (int x = x0; x <= x1; ++x) {
-            const float weight = (1 - std::abs(x - p[0]) / reach) * (1 - std::abs(y - p[1]) / reach);
-            at_pixel(y, x, p[2] + gx * (x - p[0]) + gy * (y - p[1]), weight);
+            const float dx = x - p[0], dy = y - p[1];
+            const float s = std::abs(dx * f[1] - dy * f[0]) / area, t = std::abs(dy * e[0] - dx * e[1]) / area;
+            if (s < 1 && t < 1) at_pixel(y, x, p[2] + gx * dx + gy * dy, (1 - s) * (1 - t));
           }
       }
   };

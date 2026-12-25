@@ -374,6 +374,35 @@ int main() {
     if (std::abs(sum / n) > 0.1 || rough / n > 0.15) { std::printf("FAIL depth from the side\n"); ++failures; }
   }
 
+  // Where the colour camera sees a surface more squarely than the left one,
+  // the matches land apart in the colour image; no pixels between are lost.
+  {
+    const double slope = 1.2, side = 160;
+    CameraModel apart = m;
+    apart.cameras[kColorCamera] = ideal_camera(-side);
+    const cv::Mat d = StereoDepth(apart, {W, H}, refined).depth_in_color(render_slanted(texture, 0, z, slope, texel),
+                                                                         render_slanted(texture, -baseline, z, slope, texel));
+    int holes = 0, seen = 0;
+    double error = 0;
+    for (int v = H / 4; v < 3 * H / 4; ++v)
+      for (int u = 3; u < W - 3; ++u) {
+        const auto any = [&](int from, int to) {
+          for (int k = from; k <= to; ++k)
+            if (d.at<float>(v, u + k) > 0) return true;
+          return false;
+        };
+        if (d.at<float>(v, u) > 0) {
+          ++seen;
+          error += std::abs(d.at<float>(v, u) - (z + slope * side) / (1 - slope * (u - CX) / F));
+        } else if (any(-3, -1) && any(1, 3)) {
+          ++holes;
+        }
+      }
+    std::printf("surface spread out in colour: %d of %d pixels lost between matches, mean |error| %.3f mm\n", holes,
+                seen + holes, error / seen);
+    if (seen < W * H / 20 || holes > seen / 50 || error / seen > 1.0) { std::printf("FAIL spread-out surface\n"); ++failures; }
+  }
+
   // A plane slanted ~50 deg looks much wider in the right view than in the
   // left; the stretched matching pass recovers most of what plain matching
   // misses.
