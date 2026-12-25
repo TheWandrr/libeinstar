@@ -2,7 +2,7 @@
 //
 //   einstar-depth CALIB FRAME_DIR FRAME_ID [OUT_PREFIX]
 //                 [--scale S] [--block B] [--uniqueness U] [--speckle-window W]
-//                 [--min-depth MM] [--max-depth MM] [--single-pass] [--backend auto|cpu|metal|cuda]
+//                 [--min-depth MM] [--max-depth MM] [--single-pass] [--backend auto|cpu|metal|cuda-sgbm|cuda]
 //
 // Reads frame_<id>_cam{0,1,2}.pgm (einstar-probe --out), prints depth
 // coverage and range, and writes OUT_PREFIX_depth.png (colour-mapped),

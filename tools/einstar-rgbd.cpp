@@ -8,9 +8,10 @@
 //
 // Depth options (defaults as in DepthParams): --min-depth-mm N, --max-depth-mm N,
 // --scale S, --single-pass (match only at stretch 1) and --backend
-// auto|cpu|metal|cuda (MatchBackend; auto is metal on Apple silicon, else
-// cpu, and both give the same depth; cuda needs a build with
-// EINSTAR_WITH_CUDA and gives slightly different depth). Matching dominates
+// auto|cpu|metal|cuda-sgbm|cuda (MatchBackend; auto is metal on Apple
+// silicon, cuda-sgbm in a build with EINSTAR_WITH_CUDA on an NVIDIA GPU, else
+// cpu, and all three give the same depth; cuda is libSGM, which can lose
+// tilted surfaces). Matching dominates
 // the cost and grows with the depth window; on a memory-bound desktop
 // (i7-4790K) 160-500 mm at scale 0.4 ran ~5x faster than the defaults.
 //

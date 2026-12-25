@@ -92,10 +92,10 @@ cv::Mat match_tiled(WindowMatcher& m, const cv::Mat& l, const cv::Mat& r, int mi
   return out;
 }
 
-#ifndef EINSTAR_WITH_CUDA
+#ifndef EINSTAR_WITH_LIBSGM
 bool cuda_matching_available() { return false; }
 std::shared_ptr<WindowMatcher> make_cuda_matcher() {
-  throw std::runtime_error("libeinstar was built without CUDA (EINSTAR_WITH_CUDA)");
+  throw std::runtime_error("libeinstar was built without libSGM (EINSTAR_WITH_CUDA and LIBSGM_ROOT)");
 }
 #endif
 

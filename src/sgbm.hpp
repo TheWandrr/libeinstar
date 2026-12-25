@@ -32,6 +32,13 @@ cv::Mat sgbm_metal(const cv::Mat& left, const cv::Mat& right, const SgbmConfig& 
 // speckle filters (for tests).
 cv::Mat sgbm_metal_raw(const cv::Mat& left, const cv::Mat& right, const SgbmConfig& c);
 
+// The same on an NVIDIA GPU (builds with EINSTAR_WITH_CUDA), with the same
+// limits as Metal.
+bool sgbm_cuda_available();
+bool sgbm_cuda_supports(const SgbmConfig& c);
+cv::Mat sgbm_cuda(const cv::Mat& left, const cv::Mat& right, const SgbmConfig& c);
+cv::Mat sgbm_cuda_raw(const cv::Mat& left, const cv::Mat& right, const SgbmConfig& c);
+
 // OpenCV's post-processing in StereoSGBM::compute: 3x3 median, then
 // speckle filtering.
 void sgbm_postprocess(cv::Mat& disp16, const SgbmConfig& c);

@@ -30,6 +30,18 @@ bool sgbm_metal_supports(const SgbmConfig& c) {
   return 3 * (93 * c.block_size * c.block_size + p2) <= 32767;
 }
 
+bool sgbm_cuda_supports(const SgbmConfig& c) { return sgbm_metal_supports(c); }
+
+#ifndef EINSTAR_WITH_CUDA
+bool sgbm_cuda_available() { return false; }
+cv::Mat sgbm_cuda_raw(const cv::Mat&, const cv::Mat&, const SgbmConfig&) {
+  throw std::runtime_error("libeinstar was built without CUDA");
+}
+cv::Mat sgbm_cuda(const cv::Mat&, const cv::Mat&, const SgbmConfig&) {
+  throw std::runtime_error("libeinstar was built without CUDA");
+}
+#endif
+
 #ifndef EINSTAR_WITH_METAL
 bool sgbm_metal_available() { return false; }
 cv::Mat sgbm_metal_raw(const cv::Mat&, const cv::Mat&, const SgbmConfig&) {

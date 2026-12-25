@@ -42,7 +42,7 @@ cv::Mat match_tiled(WindowMatcher& m, const cv::Mat& l, const cv::Mat& r, int mi
                     const DepthParams& p);
 
 // libSGM on CUDA (match_cuda.cpp). cuda_matching_available() is false
-// without EINSTAR_WITH_CUDA or a CUDA device; make_cuda_matcher() then
+// without EINSTAR_WITH_LIBSGM or a CUDA device; make_cuda_matcher() then
 // throws std::runtime_error.
 bool cuda_matching_available();
 std::shared_ptr<WindowMatcher> make_cuda_matcher();

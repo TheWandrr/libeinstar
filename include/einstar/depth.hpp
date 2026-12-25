@@ -35,21 +35,24 @@ cv::Mat to_calibration_orientation(const cv::Mat& image, unsigned stream_camera)
 cv::Mat color_in_calibration_orientation(const cv::Mat& raw_bayer);
 
 // Stereo matcher behind StereoDepth. Cpu is OpenCV's StereoSGBM. Metal
-// (Apple GPUs) reproduces it bit for bit. Cuda matches on an NVIDIA GPU with
-// libSGM (builds with EINSTAR_WITH_CUDA); it compares census transforms
-// instead of intensities, so its depth differs slightly from Cpu's and it
-// has its own penalties (DepthParams::cuda_p1, cuda_p2). Auto picks Metal
-// when available, else Cpu; it uses the CPU for windows Metal does not
-// support (over 1024 disparities) and for good after a Metal failure. It
-// never switches to a matcher whose depth differs, so Cuda must be asked for.
-enum class MatchBackend { Auto, Cpu, Metal, Cuda };
+// (Apple GPUs) and CudaSgbm (NVIDIA GPUs, builds with EINSTAR_WITH_CUDA)
+// reproduce it bit for bit. Cuda matches on an NVIDIA GPU with libSGM (when
+// that was found too); it compares census transforms instead of intensities,
+// so its depth differs from Cpu's and it has its own penalties
+// (DepthParams::cuda_p1, cuda_p2). It can lose surfaces the others match:
+// on tilted views of a box at ~25 cm it found depth on 4% of the box where
+// they found 39%. Auto picks Metal or CudaSgbm when available, else Cpu; it
+// uses the CPU for windows they do not support (over 1024 disparities) and
+// for good after a GPU failure. It never switches to a matcher whose depth
+// differs, so Cuda must be asked for.
+enum class MatchBackend { Auto, Cpu, Metal, Cuda, CudaSgbm };
 
 // Whether a backend can run here: built in and, for GPUs, a device present.
 // Auto and Cpu always can.
 bool backend_available(MatchBackend backend);
 // The concrete backends (not Auto) that can run here, Cpu first.
 std::vector<MatchBackend> available_backends();
-// "auto", "cpu", "metal", "cuda", and back.
+// "auto", "cpu", "metal", "cuda", "cuda-sgbm", and back.
 const char* to_string(MatchBackend backend);
 std::optional<MatchBackend> parse_match_backend(std::string_view name);
 

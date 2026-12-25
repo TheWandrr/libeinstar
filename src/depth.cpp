@@ -39,13 +39,14 @@ bool backend_available(MatchBackend backend) {
   switch (backend) {
     case MatchBackend::Metal: return detail::sgbm_metal_available();
     case MatchBackend::Cuda: return detail::cuda_matching_available();
+    case MatchBackend::CudaSgbm: return detail::sgbm_cuda_available();
     default: return true;
   }
 }
 
 std::vector<MatchBackend> available_backends() {
   std::vector<MatchBackend> out;
-  for (MatchBackend b : {MatchBackend::Cpu, MatchBackend::Metal, MatchBackend::Cuda})
+  for (MatchBackend b : {MatchBackend::Cpu, MatchBackend::Metal, MatchBackend::Cuda, MatchBackend::CudaSgbm})
     if (backend_available(b)) out.push_back(b);
   return out;
 }
@@ -56,12 +57,14 @@ const char* to_string(MatchBackend backend) {
     case MatchBackend::Cpu: return "cpu";
     case MatchBackend::Metal: return "metal";
     case MatchBackend::Cuda: return "cuda";
+    case MatchBackend::CudaSgbm: return "cuda-sgbm";
   }
   return "?";
 }
 
 std::optional<MatchBackend> parse_match_backend(std::string_view name) {
-  for (MatchBackend b : {MatchBackend::Auto, MatchBackend::Cpu, MatchBackend::Metal, MatchBackend::Cuda})
+  for (MatchBackend b : {MatchBackend::Auto, MatchBackend::Cpu, MatchBackend::Metal, MatchBackend::Cuda,
+                         MatchBackend::CudaSgbm})
     if (name == to_string(b)) return b;
   return std::nullopt;
 }
@@ -135,22 +138,26 @@ cv::Mat match(const cv::Mat& l, const cv::Mat& r, int min_disp, int num_disp, co
                      cv::Scalar(0));
   const detail::SgbmConfig c = sgbm_config(p, num_disp);
   cv::Mat d16, d;
-  // Auto matches on the CPU where Metal does not support the configuration,
-  // and for good after a Metal failure (StereoDepth rejects unsupported
-  // configurations for an explicit Metal backend).
-  static std::atomic<bool> metal_failed{false};
-  const bool metal = p.backend == MatchBackend::Metal ||
-                     (p.backend == MatchBackend::Auto && !metal_failed && detail::sgbm_metal_available() &&
-                      detail::sgbm_metal_supports(c));
-  if (metal && p.backend == MatchBackend::Auto) {
+  // Auto matches on the CPU where the GPU does not support the
+  // configuration, and for good after a GPU failure (StereoDepth rejects
+  // unsupported configurations for an explicit GPU backend).
+  static std::atomic<bool> gpu_failed{false};
+  const bool any = p.backend == MatchBackend::Auto;
+  const auto use = [&](MatchBackend b, bool supported) {
+    return p.backend == b || (any && !gpu_failed && supported && backend_available(b));
+  };
+  const auto gpu = use(MatchBackend::Metal, detail::sgbm_metal_supports(c))      ? detail::sgbm_metal
+                   : use(MatchBackend::CudaSgbm, detail::sgbm_cuda_supports(c)) ? detail::sgbm_cuda
+                                                                                : nullptr;
+  if (gpu && any) {
     try {
-      d16 = detail::sgbm_metal(lpad, rpad, c);
+      d16 = gpu(lpad, rpad, c);
     } catch (const std::exception& e) {
-      std::fprintf(stderr, "einstar: Metal matching failed, using the CPU: %s\n", e.what());
-      metal_failed = true;
+      std::fprintf(stderr, "einstar: GPU matching failed, using the CPU: %s\n", e.what());
+      gpu_failed = true;
     }
-  } else if (metal) {
-    d16 = detail::sgbm_metal(lpad, rpad, c);
+  } else if (gpu) {
+    d16 = gpu(lpad, rpad, c);
   }
   if (d16.empty()) d16 = detail::sgbm_cpu(lpad, rpad, c);
   d16.colRange(num_disp + pad_l, num_disp + pad_l + l.cols).convertTo(d, CV_32F, 1.0 / 16.0);
@@ -222,12 +229,12 @@ StereoDepth::StereoDepth(const CameraModel& model, cv::Size size, DepthParams pa
   // Rectified disparity u_l - u_r = f*B/Z + disp_offset_.
   min_disp_ = floor16(f_ * baseline_mm_ / params.max_depth_mm + disp_offset_);
   num_disp_ = std::max(16, ceil16(f_ * baseline_mm_ / params.min_depth_mm + disp_offset_ - min_disp_));
-  if (params.backend == MatchBackend::Metal)
+  if (params.backend == MatchBackend::Metal || params.backend == MatchBackend::CudaSgbm)
     for (const double k : params.stretches)
       if (k > 0 &&
           !detail::sgbm_metal_supports(sgbm_config(params, stretch_window(k, scaled_.width - 1, min_disp_, num_disp_).second)))
         throw std::invalid_argument(
-            "Metal matching does not support these parameters (at most 1024 disparities: raise min_depth_mm or "
+            "GPU matching does not support these parameters (at most 1024 disparities: raise min_depth_mm or "
             "lower scale; block_size up to 15)");
   if (tiled_)
     for (const double k : params.stretches)

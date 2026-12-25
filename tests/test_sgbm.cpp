@@ -1,5 +1,5 @@
-// The Metal SGBM must reproduce OpenCV's StereoSGBM (MODE_SGBM_3WAY) bit
-// for bit. Compares the two on synthetic speckle pairs covering the edge
+// The GPU SGBMs (Metal, CUDA) must reproduce OpenCV's StereoSGBM
+// (MODE_SGBM_3WAY) bit for bit. Compares the two on synthetic speckle pairs covering the edge
 // cases (image borders, stripe boundaries, block sizes, uniqueness off), and
 // on real frames when EINSTAR_CALIB and EINSTAR_FRAMES are set:
 //
@@ -60,9 +60,16 @@ void synthetic_pair(cv::Size size, int max_disp, int seed, cv::Mat& left, cv::Ma
   }
 }
 
-int compare(const char* name, const cv::Mat& l, const cv::Mat& r, const SgbmConfig& c) {
+// The GPU matcher under test.
+struct Gpu {
+  MatchBackend backend;
+  cv::Mat (*match)(const cv::Mat&, const cv::Mat&, const SgbmConfig&);
+  cv::Mat (*raw)(const cv::Mat&, const cv::Mat&, const SgbmConfig&);
+};
+
+int compare(const Gpu& g, const char* name, const cv::Mat& l, const cv::Mat& r, const SgbmConfig& c) {
   const cv::Mat cpu = detail::sgbm_cpu(l, r, c);
-  const cv::Mat gpu = detail::sgbm_metal(l, r, c);
+  const cv::Mat gpu = g.match(l, r, c);
   const int diff = cv::countNonZero(cpu != gpu);
   const int valid = cv::countNonZero(cpu >= 0);
   std::printf("%-44s %5dx%-4d D=%-4d block %d: %d/%d pixels differ (%d valid)\n", name, l.cols, l.rows,
@@ -89,7 +96,7 @@ SgbmConfig config(int D, int block, int uniqueness = 20) {
   return c;
 }
 
-int synthetic_cases() {
+int synthetic_cases(const Gpu& g) {
   int failures = 0;
   struct Case {
     const char* name;
@@ -103,18 +110,21 @@ int synthetic_cases() {
       {"16 disparities", {160, 64}, 16, 5, 20},
       {"tiny height (empty stripes)", {120, 5}, 32, 5, 20},
       {"D not a multiple of 32", {300, 150}, 112, 5, 20},
+      {"block 1", {180, 90}, 48, 1, 20},
+      {"one column to match", {65, 70}, 64, 5, 20},
+      {"most disparities", {1300, 90}, 1024, 5, 20},
       {"realistic (scale 0.5, stretch 1)", {1501, 610}, 608, 5, 20},
   };
   for (const Case& t : cases) {
     cv::Mat l, r;
     synthetic_pair(t.size, t.D, 7, l, r);
-    failures += compare(t.name, l, r, config(t.D, t.block, t.uniqueness));
+    failures += compare(g, t.name, l, r, config(t.D, t.block, t.uniqueness));
   }
   return failures;
 }
 
 // The padded pair StereoDepth matches for its first stretch.
-int real_cases(const char* calib_path, const char* frames) {
+int real_cases(const Gpu& g, const char* calib_path, const char* frames) {
   auto calib = load_calibration(calib_path);
   if (!calib.model) {
     std::printf("cannot load %s\n", calib_path);
@@ -165,7 +175,7 @@ int real_cases(const char* calib_path, const char* frames) {
     c.speckle_range = params.speckle_range;
     char name[64];
     std::snprintf(name, sizeof name, "real frame %d", id);
-    failures += compare(name, lpad, rpad, c);
+    failures += compare(g, name, lpad, rpad, c);
     if (bench) {
       auto time = [&](auto f) {
         f();  // warm-up (and shader build)
@@ -175,14 +185,14 @@ int real_cases(const char* calib_path, const char* frames) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / n;
       };
       const double cpu = time([&] { detail::sgbm_cpu(lpad, rpad, c); });
-      const double gpu_raw = time([&] { detail::sgbm_metal_raw(lpad, rpad, c); });
-      const double gpu = time([&] { detail::sgbm_metal(lpad, rpad, c); });
-      std::printf("  bench: cpu %.1f ms, metal %.1f ms (GPU part %.1f ms)\n", cpu, gpu, gpu_raw);
+      const double gpu_raw = time([&] { g.raw(lpad, rpad, c); });
+      const double gpu = time([&] { g.match(lpad, rpad, c); });
+      std::printf("  bench: cpu %.1f ms, %s %.1f ms (GPU part %.1f ms)\n", cpu, to_string(g.backend), gpu, gpu_raw);
     }
     // End to end: StereoDepth with either backend gives the same depth.
     DepthParams pc = params, pm = params;
     pc.backend = MatchBackend::Cpu;
-    pm.backend = MatchBackend::Metal;
+    pm.backend = g.backend;
     const StereoDepth dc(*calib.model, img[0].size(), pc), dm(*calib.model, img[0].size(), pm);
     const cv::Mat zc = dc.depth_in_color(left, right), zm = dm.depth_in_color(left, right);
     const int zdiff = cv::countNonZero(zc != zm);
@@ -195,7 +205,7 @@ int real_cases(const char* calib_path, const char* frames) {
         for (int i = 0; i < 5; ++i) sd.depth_in_color(left, right);
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5;
       };
-      std::printf("  depth_in_color bench: cpu %.1f ms, metal %.1f ms\n", time(dc), time(dm));
+      std::printf("  depth_in_color bench: cpu %.1f ms, %s %.1f ms\n", time(dc), to_string(g.backend), time(dm));
     }
   }
   return failures;
@@ -204,14 +214,20 @@ int real_cases(const char* calib_path, const char* frames) {
 }  // namespace
 
 int main() {
-  if (!detail::sgbm_metal_available()) {
-    std::printf("Metal unavailable: skipped\n");
-    return 0;
+  int failures = 0, tested = 0;
+  for (const Gpu& g : {Gpu{MatchBackend::Metal, detail::sgbm_metal, detail::sgbm_metal_raw},
+                       Gpu{MatchBackend::CudaSgbm, detail::sgbm_cuda, detail::sgbm_cuda_raw}}) {
+    if (!backend_available(g.backend)) {
+      std::printf("%s unavailable: skipped\n", to_string(g.backend));
+      continue;
+    }
+    std::printf("%s\n", to_string(g.backend));
+    ++tested;
+    failures += synthetic_cases(g);
+    const char* calib = std::getenv("EINSTAR_CALIB");
+    const char* frames = std::getenv("EINSTAR_FRAMES");
+    if (calib && frames) failures += real_cases(g, calib, frames);
   }
-  int failures = synthetic_cases();
-  const char* calib = std::getenv("EINSTAR_CALIB");
-  const char* frames = std::getenv("EINSTAR_FRAMES");
-  if (calib && frames) failures += real_cases(calib, frames);
-  std::printf(failures ? "FAIL (%d)\n" : "PASS\n", failures);
+  if (tested) std::printf(failures ? "FAIL (%d)\n" : "PASS\n", failures);
   return failures ? 1 : 0;
 }

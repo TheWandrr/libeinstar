@@ -1,5 +1,5 @@
 // MatchBackend::Cuda: one pass of libSGM (https://github.com/fixstars/libSGM)
-// for match_tiled(). Built with EINSTAR_WITH_CUDA.
+// for match_tiled(). Built with EINSTAR_WITH_CUDA when libSGM is found.
 #include "match_tiled.hpp"
 
 #include <cuda_runtime.h>
