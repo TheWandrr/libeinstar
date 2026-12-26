@@ -302,6 +302,31 @@ int main() {
       std::printf("refinement on the GPU: %d of %d matches differ from the CPU's\n", differ, kept);
       if (kept < 10000 || differ > 0) { std::printf("FAIL refinement on the GPU\n"); ++failures; }
     }
+    // Starts 3 full pixels off, as on slanted surfaces up close: too far, unless
+    // there is so much disparity that this is little depth.
+    {
+      cv::Mat lr, rr, fl, fr;
+      sd.rectify(sl, sr, lr, rr);
+      cv::resize(lr, fl, {}, 2, 2, cv::INTER_CUBIC);
+      cv::resize(rr, fr, {}, 2, 2, cv::INTER_CUBIC);
+      const cv::Mat found = sd.disparity(lr, rr);
+      cv::Mat right_there = found.clone(), far = found + 1.5, near = far.clone();
+      detail::RefineConfig config;
+      detail::refine_disparity(fl, fr, right_there, config);
+      detail::refine_disparity(fl, fr, far, config);
+      config.offset = 2 * sd.disparity_offset();
+      config.near_disparity = 1161 * baseline / z / 1.6;
+      cv::Mat start = found + 1.5;
+      detail::refine_disparity(fl, fr, near, config);
+      const int all = cv::countNonZero(right_there > 0), few = cv::countNonZero(far > 0);
+      const int same = cv::countNonZero((right_there > 0) & (cv::abs(near - right_there) < 0.05));
+      std::printf("refinement from 3 px off: %d of %d matches found, %d with the limit for far ones\n", same, all, few);
+      if (all < 10000 || same < 0.6 * all || few > 0.05 * all) { std::printf("FAIL refinement up close\n"); ++failures; }
+      if (backend_available(MatchBackend::CudaSgbm)) {
+        detail::refine_disparity(fl, fr, start, config, true);
+        if (cv::countNonZero(start != near) > 0) { std::printf("FAIL refinement up close on the GPU\n"); ++failures; }
+      }
+    }
     cv::Mat wrong(H, W, CV_8U), disp(H / 2, W / 2, CV_32F, cv::Scalar(20));
     cv::randu(wrong, 0, 255);
     detail::refine_disparity(left, wrong, disp, {});

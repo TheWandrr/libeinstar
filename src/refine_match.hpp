@@ -18,6 +18,11 @@ struct RefineConfig {
   double native = 2;        // pixels of the full images per pixel of the disparity image
   double min_score = 0.8;   // correlation a refined match must reach
   double max_shift = 2;     // full pixels it may move from the start
+  // Matches with more disparity than this (full pixels, not counting `offset`,
+  // that of a point at infinity) may move further, so that the change in depth
+  // stays the same: near, slanted surfaces start several pixels off. 0: never.
+  double near_disparity = 0;
+  double offset = 0;
   double min_variance = 4;  // grey levels squared; less is too dark or plain to fit
 };
 
@@ -76,6 +81,8 @@ EINSTAR_HOST_DEVICE inline bool refine_match(const ImageView<std::uint8_t>& left
   // Slopes from the disparities around, 0 across a jump.
   double d = start * config.native, di = 0, dj = 0, score = 0;
   const double d0 = d;
+  const double nearer = config.near_disparity > 0 ? (d0 - config.offset) / config.near_disparity : 0;
+  const double max_shift = config.max_shift * (nearer > 1 ? nearer * nearer : 1);
   if (u >= kSlope && u < disp.cols - kSlope) {
     const double s = (disp.row(v)[u + kSlope] - disp.row(v)[u - kSlope]) / (2.0 * kSlope);
     if (slope_in_range(s)) di = s;
@@ -118,7 +125,7 @@ EINSTAR_HOST_DEVICE inline bool refine_match(const ImageView<std::uint8_t>& left
     d += step;
     di += (c01 * b0 + c11 * b1 + c12 * b2) / det;
     dj += (c02 * b0 + c12 * b1 + c22 * b2) / det;
-    if (!(std::fabs(d - d0) < config.max_shift && slope_in_range(di) && slope_in_range(dj))) return false;
+    if (!(std::fabs(d - d0) < max_shift && slope_in_range(di) && slope_in_range(dj))) return false;
     if (std::fabs(step) < kDone) break;
   }
   if (score < config.min_score) return false;

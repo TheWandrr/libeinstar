@@ -377,6 +377,9 @@ cv::Mat StereoDepth::depth_in_color(const cv::Mat& ir_left, const cv::Mat& ir_ri
     cv::remap(r, rr, full_r1_, full_r2_, cv::INTER_LINEAR);
     detail::RefineConfig config;
     config.native = 1 / params_.scale;
+    constexpr double kNearMm = 350;  // tested on recordings at 230, 330 and 440 mm
+    config.near_disparity = f_ * baseline_mm_ / kNearMm * config.native;
+    config.offset = disp_offset_ * config.native;
     // On the GPU where there is one, with the same result.
     static std::atomic<bool> gpu_failed{false};
     const bool gpu = !gpu_failed && params_.backend != MatchBackend::Cpu && backend_available(MatchBackend::CudaSgbm);
