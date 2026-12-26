@@ -38,6 +38,24 @@ struct Frame {
   std::vector<std::uint8_t> data;
 };
 
+// Which trigger a picture belongs to, counted on: frame ids start again at 0
+// after 255. A picture that comes late is counted right, too, and so are gaps,
+// up to 127.
+class TriggerCount {
+ public:
+  long of(std::uint32_t frame_id) {
+    const auto id = static_cast<std::uint8_t>(frame_id);
+    const long n = started_ ? latest_ + static_cast<std::int8_t>(static_cast<std::uint8_t>(id - static_cast<std::uint8_t>(latest_))) : id;
+    if (!started_ || n > latest_) latest_ = n;
+    started_ = true;
+    return n;
+  }
+
+ private:
+  long latest_ = 0;
+  bool started_ = false;
+};
+
 enum class StreamEvent {
   Accepted,
   FrameComplete,

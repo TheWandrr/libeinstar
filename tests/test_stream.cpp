@@ -62,3 +62,16 @@ TEST(camera_field_maps_bitmask_to_index) {
   i.camera_field = 3;
   CHECK(!i.camera_index().has_value());
 }
+
+TEST(triggers_are_counted_on_when_the_ids_start_again) {
+  TriggerCount c;
+  CHECK(c.of(253) == 253);
+  CHECK(c.of(255) == 255);
+  CHECK(c.of(0) == 256);
+  CHECK(c.of(255) == 255);  // a picture that comes late
+  CHECK(c.of(3) == 259);
+  CHECK(c.of(120) == 376);
+  CHECK(c.of(200) == 456);
+  CHECK(c.of(0) == 512);
+  CHECK(c.of(0x1ff) == 511);  // only the lowest byte counts
+}

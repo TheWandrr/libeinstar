@@ -140,7 +140,7 @@ class Device {
   // packed counts (opcode 0x41), then a 1 s settle when RGB is disabled.
   Status set_trigger_counts(unsigned mono, unsigned rgb);
   // Scan start: `mono` IR and `rgb` colour frames per trigger cycle (opcode
-  // 0x41), period 90000 (likely microseconds, ~11 Hz). Requires allow_writes.
+  // 0x41), period 90000 (microseconds, 11.1 Hz). Requires allow_writes.
   Status start_scanning(std::uint32_t trigger_period = 90000, unsigned mono = 1, unsigned rgb = 1);
   // Scan start with the settings' trigger ratio, after apply(settings).
   Status start_scanning(const ScanSettings& settings, std::uint32_t trigger_period = 90000);

@@ -39,7 +39,17 @@
 // can follow the directory. Live mode reads the calibration from the scanner
 // unless --calib is given, keeps the IR exposure steady with AutoExposure and
 // runs until Ctrl-C or --seconds. --save-raw DIR also keeps the camera images
-// behind each frame (4 MB each), to make the depth again later with --replay.
+// behind each frame (4 MB each), to make the depth again later with --replay,
+// and DIR/calibration.data_cm, the calibration that goes with them.
+//
+// --infrared-per-colour N, with --save-raw, takes N infrared pairs for each
+// colour picture. USB 2 is what limits the scanner: with fewer colour pictures
+// it sends more pairs, 15.8 a second for 3 instead of 11.1. A frame is still made of
+// each colour picture and the pair taken with it, so there are fewer frames, but
+// the pairs in between are kept as DIR/between_TTTTTTTT_cam0.pgm and _cam1.pgm.
+// T counts the scanner's triggers. DIR/triggers.txt has "frame trigger" of every
+// frame, so that it is known where between two frames a pair was taken.
+//
 // While scanning live, OUT_DIR/light.jpg shows how the infrared light falls on
 // the scene now: red where it is too bright for depth, blue where too dark.
 // OUT_DIR/near is there while the scanner is too near for depth, with the
@@ -82,6 +92,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -105,6 +116,7 @@ std::atomic<bool> g_stop{false}, g_press{false};
 struct FrameSet {
   cv::Mat ir[2];
   cv::Mat color;
+  long trigger = 0;
   bool keep = true;  // false: only to show what the scanner sees
 };
 
@@ -519,7 +531,8 @@ int replay(Writer& writer, AlignedDepth& depth, const std::string& dir) {
 // Whether the computer keeps up with the scanner: OUT_DIR/pace.
 class Pace {
  public:
-  explicit Pace(fs::path dir) : dir_(std::move(dir)) {}
+  // every: triggers for each picture that a frame is made of.
+  explicit Pace(fs::path dir, long every = 1) : dir_(std::move(dir)), every_(every) {}
   // An image of set `id` came. Sets that were lost on the way count, too.
   void came(std::uint32_t id) {
     if (last_ && id == *last_) return;
@@ -532,25 +545,93 @@ class Pace {
     const auto now = std::chrono::steady_clock::now();
     if (now - told_ < std::chrono::milliseconds(300)) return;
     told_ = now;
-    std::ofstream(dir_ / ".pace") << taken_ << ' ' << used_ << ' ' << shortened_ << '\n';
+    std::ofstream(dir_ / ".pace") << taken_ / every_ << ' ' << used_ << ' ' << shortened_ << '\n';
     std::error_code ec;
     fs::rename(dir_ / ".pace", dir_ / "pace", ec);
   }
   void say() const {
-    std::printf("the scanner took %ld frames; %ld were used, %ld of them without the second stretch\n", taken_.load(),
+    std::printf("the scanner took %ld frames; %ld were used, %ld of them without the second stretch\n", taken_ / every_,
                 used_, shortened_.load());
   }
 
  private:
   fs::path dir_;
+  long every_;
   std::optional<std::uint32_t> last_;
   std::atomic<long> taken_{0}, shortened_{0};
   long used_ = 0;
   std::chrono::steady_clock::time_point told_{};
 };
 
+// Keeps infrared pairs without a colour picture of their own, in a thread of its own.
+class Between {
+ public:
+  explicit Between(fs::path dir) : dir_(std::move(dir)), triggers_(dir_ / "triggers.txt") {
+    thread_ = std::thread([this] { save(); });
+  }
+  ~Between() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      end_ = true;
+    }
+    come_.notify_one();
+    thread_.join();
+    std::printf("%ld infrared pairs kept between the frames", saved_);
+    if (lost_) std::printf(", %ld lost: the disk is too slow", lost_);
+    std::printf("\n");
+  }
+  void keep(FrameSet&& set) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (waiting_.size() >= kMost) ++lost_;
+    else waiting_.push_back(std::move(set));
+    come_.notify_one();
+  }
+  // Frame n was taken at this trigger.
+  void frame(int n, long trigger) { triggers_ << n << ' ' << trigger << std::endl; }
+
+ private:
+  static constexpr std::size_t kMost = 48;  // pairs in memory, 2.6 MB each
+  void save() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+      come_.wait(lock, [&] { return end_ || !waiting_.empty(); });
+      if (waiting_.empty()) return;
+      const FrameSet set = std::move(waiting_.front());
+      waiting_.pop_front();
+      lock.unlock();
+      bool good = true;
+      for (int cam = 0; cam < 2 && good; ++cam) {
+        char name[64];
+        std::snprintf(name, sizeof name, "between_%08ld_cam%d.pgm", set.trigger, cam);
+        good = cv::imwrite((dir_ / name).string(), set.ir[cam]);
+      }
+      lock.lock();
+      ++(good ? saved_ : lost_);
+    }
+  }
+
+  fs::path dir_;
+  std::ofstream triggers_;
+  std::mutex mutex_;
+  std::condition_variable come_;
+  std::deque<FrameSet> waiting_;
+  bool end_ = false;
+  long saved_ = 0, lost_ = 0;
+  std::thread thread_;
+};
+
+// Triggers may come as fast as this many infrared pairs per colour picture can
+// be sent; the scanner leaves some out where they come faster (measured with 3).
+std::uint32_t trigger_period_us(unsigned infrared_per_colour) {
+  if (infrared_per_colour <= 1) return 90000;  // EXStar's
+  return infrared_per_colour == 2 ? 59000 : 55000;
+}
+
 int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoExposureParams& light, const ScanRange* range, int seconds,
-         const fs::path& dir, bool with_buttons) {
+         const fs::path& dir, bool with_buttons, Between* between) {
+  std::optional<ButtonWatch> buttons;
+  std::atomic<bool> scanning{!with_buttons};
+  TriggerCount triggers;
   std::mutex m;
   std::condition_variable ready_cv;
   std::map<std::uint32_t, FrameSet> pending;
@@ -558,7 +639,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoEx
   cv::Mat last_color;
   std::uint32_t current = 0;  // set of the latest image
   int discard = 2;  // the first sets after the trigger starts are overexposed (as in CameraEinstar)
-  Pace pace(dir);
+  Pace pace(dir, between ? static_cast<long>(settings.mono_triggers) : 1);
   auto s = dev.start_stream([&](Frame&& f) {
     const auto cam = f.info.camera_index();
     if (!cam) return;
@@ -571,15 +652,21 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoEx
       if (discard > 0) --discard;
       else if (!color.empty()) {
         ready.push_back(std::move(it->second));
-        if (ready.size() > 2) ready.pop_front();  // keep latency low
+        if (ready.size() > 2) {  // keep latency low
+          if (between && scanning) between->keep(std::move(ready.front()));
+          ready.pop_front();
+        }
         ready_cv.notify_one();
+      } else if (between && scanning) {
+        between->keep(std::move(it->second));
       }
       pending.erase(it);
     };
     // A set's colour image arrives after its IR pair. With fewer colour than
     // IR triggers some sets have none: they get the latest one once the next
     // set starts.
-    if (f.info.frame_id != current) finish(current, last_color);
+    // Or they are kept as they are, for what comes after the scan.
+    if (f.info.frame_id != current) finish(current, between ? cv::Mat() : last_color);
     current = f.info.frame_id;
     if (discard == 0) pace.came(current);
     if (*cam == 2) {
@@ -588,6 +675,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoEx
       return;
     }
     pending[current].ir[*cam] = img;
+    pending[current].trigger = triggers.of(current);
     while (pending.size() > 8) pending.erase(pending.begin());
   }, static_cast<std::size_t>(kWidth) * kHeight);
   if (!s) {
@@ -607,17 +695,17 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoEx
     stop();
     return 1;
   }
-  if (auto st = dev.start_scanning(settings); !st) {
+  if (auto st = dev.start_scanning(settings, trigger_period_us(between ? settings.mono_triggers : 1)); !st) {
     std::fprintf(stderr, "start scanning failed: %s\n", st.error().message.c_str());
     stop();
     return 1;
   }
   const AutoExposure ae(light);
   std::atomic<std::uint32_t> exposure{settings.ir_exposure_us};
-  std::optional<ButtonWatch> buttons;
   if (with_buttons) buttons.emplace(dev, dir);
   std::optional<std::chrono::steady_clock::time_point> start;  // of the first frame that is kept
   if (!buttons) start = std::chrono::steady_clock::now();
+  int kept = 0;  // as process() counts them
   const auto next_set = [&]() -> std::optional<FrameSet> {
     FrameSet set;
     {
@@ -629,7 +717,9 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoEx
       set = std::move(ready.front());
       ready.pop_front();
     }
-    set.keep = !buttons || buttons->scanning();
+    set.keep = scanning = !buttons || buttons->scanning();
+    if (set.keep && between) between->frame(kept, set.trigger);
+    kept += set.keep;
     if (set.keep && !start) start = std::chrono::steady_clock::now();
     if (auto next = ae.update(ByteView(set.ir[0].data, set.ir[0].total()), ByteView(set.ir[1].data, set.ir[1].total()),
                               exposure)) {
@@ -675,6 +765,7 @@ int main(int argc, char** argv) {
   std::optional<float> min_depth, max_depth;  // given on the command line
   bool markers = true, measure_rows = true, buttons = false;
   bool natural_colours = false;
+  int infrared_per_colour = 1;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--calib" && i + 1 < argc) calib_path = argv[++i];
@@ -706,6 +797,13 @@ int main(int argc, char** argv) {
       light = *p;
     }
     else if (a == "--exstar-lighting") settings = ScanSettings::exstar_v210();
+    else if (a == "--infrared-per-colour" && i + 1 < argc) {
+      infrared_per_colour = std::atoi(argv[++i]);
+      if (infrared_per_colour < 1 || infrared_per_colour > 8) {
+        std::fprintf(stderr, "--infrared-per-colour %s: 1 to 8\n", argv[i]);
+        return 2;
+      }
+    }
     else if (a == "--no-markers") markers = false;
     else if (a == "--natural-colours") natural_colours = true;
     else if (a == "--buttons") buttons = true;
@@ -736,10 +834,17 @@ int main(int argc, char** argv) {
   }
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
-                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] [--faint-markers] [--natural-colours] [--buttons] [--light dim|normal|bright] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
+                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR [--infrared-per-colour N]] [--exstar-lighting] [--no-markers] [--faint-markers] [--natural-colours] [--buttons] [--light dim|normal|bright] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
                  "       depth: [--range close|normal|far] [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--sharp-edges] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;
+  }
+  if (infrared_per_colour > 1) {
+    if (raw_dir.empty() || !replay_dir.empty()) {
+      std::fprintf(stderr, "--infrared-per-colour needs the scanner and --save-raw: the pairs in between are only kept as they are\n");
+      return 2;
+    }
+    settings.mono_triggers = static_cast<unsigned>(infrared_per_colour);
   }
   if (range) {
     params.min_depth_mm = range->min_mm;
@@ -802,6 +907,9 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "--save-raw %s: not an empty directory\n", raw_dir.c_str());
       return 1;
     }
+    const auto bytes = camera_model_bytes(*model);
+    std::ofstream(fs::path(raw_dir) / "calibration.data_cm", std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
   }
   std::unique_ptr<AlignedDepth> depth;
   try {
@@ -821,7 +929,9 @@ int main(int argc, char** argv) {
   Writer writer(out, *depth, colors, markers);
   if (!raw_dir.empty()) writer.save_raw_to(raw_dir);
   if (dev) writer.show_light();
-  const int rc = dev ? live(*dev, writer, settings, light, range, seconds, out, buttons) : replay(writer, *depth, replay_dir);
+  std::optional<Between> between;
+  if (infrared_per_colour > 1) between.emplace(raw_dir);
+  const int rc = dev ? live(*dev, writer, settings, light, range, seconds, out, buttons, between ? &*between : nullptr) : replay(writer, *depth, replay_dir);
   writer.finish();
   std::printf("wrote %d frames to %s\n", writer.count(), out.c_str());
   return rc;

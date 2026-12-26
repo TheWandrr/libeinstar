@@ -105,7 +105,7 @@ retries, up to 5 times.
 | 0x26 / 0x27 | get / **set gain** | set: `mask, u16` (len 3); get: u16 at 9 | 16 | [der] |
 | 0x2e | pixel bits | sel | 16 | [der] |
 | 0x40 / 0x41 | get / **set trigger counts** | one byte: RGB count << 4 \| mono count | 10 | [der] |
-| 0x48 / 0x49 | get / **set trigger period** | u32 (len 4) | 50 | [der] |
+| 0x48 / 0x49 | get / **set trigger period** | u32 (len 4), µs [obs] | 50 | [der] |
 | 0x50 | temperature | BE16 at 9, `>> 7` (LM75 style, units [?]) | 16 | [der] |
 | 0x51 | sensor count | u8 at 9 (log: 3) | 16 | [der] |
 | 0x57 / 0x58 | flash page read / **write** | via bulk, see below | | [der] |
@@ -185,6 +185,24 @@ raw USB transfer:
 Frames are 1280×1024, 8-bit [obs, log]. A capture group has two IR images and
 one colour image. The colour camera delivers raw Bayer data, converted with
 OpenCV `COLOR_BayerRG2BGR` (code 0x30) [der].
+
+The lowest byte of the frame id counts triggers and starts again after 255
+(`TriggerCount`). The IR images and the colour image of a trigger have the same one [obs].
+
+**How many images a second** [obs, V2.10]: the trigger period is in µs, so that EXStar's
+90000 gives 11.1 IR pairs a second. The scanner connects as a USB 2.0 device, and
+that is the limit, at about 49 MB/s. With fewer colour images there is room for more IR pairs:
+
+| Period (µs) | 1:1 | 2:1 | 3:1 |
+|---|---|---|---|
+| 90000 | 11.1 | | 11.1 |
+| 78000 | 12.3 | | 12.5 (80000) |
+| 66000 | 12.3 | 13.8 | 14.7 (62000) |
+| 55000 | | 14.4 (59000) | 15.8 |
+| 42000 | | 14.8 (52000) | 15.8 |
+
+Triggers that come faster than the images can be sent are left out. The brightness
+stays the same.
 
 ## Calibration
 
@@ -298,5 +316,5 @@ with one source at a time.
 
 1. Whether other Einstar units use the same PID and whether any firmware enables the XOR mask (off on both units).
 2. Stream header bytes 0..1 and the timestamp interpretation.
-3. Units of exposure (µs assumed), gain and trigger period. Temperature: see system 0x07 above. The camera-group 0x50 value reads 0.
+3. Units of exposure (µs assumed) and gain. Temperature: see system 0x07 above. The camera-group 0x50 value reads 0.
 4. Which feature flag enables the 0x07 temperature fields.
