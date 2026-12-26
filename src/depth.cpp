@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "match_tiled.hpp"
+#include "lone_spots.hpp"
 #include "opening.hpp"
 #include "refine.hpp"
 
@@ -575,29 +576,37 @@ std::vector<cv::Point2f> bright_blobs(const cv::Mat& img) {
 std::vector<cv::Point3f> StereoDepth::markers_in_color(const cv::Mat& ir_left, const cv::Mat& ir_right) const {
   const cv::Mat& l = left_ == kIrLeftCamera ? ir_left : ir_right;
   const cv::Mat& r = left_ == kIrLeftCamera ? ir_right : ir_left;
-  std::vector<cv::Point2f> bl = bright_blobs(l), br = bright_blobs(r), rl, rr;
-  std::vector<cv::Point3f> out;
-  if (bl.empty() || br.empty()) return out;
-  cv::undistortPoints(bl, rl, K_l_, D_l_, R1_, P1_);
-  cv::undistortPoints(br, rr, K_r_, D_r_, R2_, P2_);
   const double f = P1_.at<double>(0, 0), cx = P1_.at<double>(0, 2), cy = P1_.at<double>(1, 2);
   const double offset = P1_.at<double>(0, 2) - P2_.at<double>(0, 2);
   constexpr double kRowTolerance = 1.5;  // px; markers are matched by rectified row
+  const auto rectify = [](const std::vector<cv::Point2f>& p, const cv::Mat& K, const cv::Mat& D, const cv::Mat& R, const cv::Mat& P) {
+    std::vector<cv::Point2f> q;
+    if (!p.empty()) cv::undistortPoints(p, q, K, D, R, P);
+    return q;
+  };
+  // Depth if these two may be the same marker, else 0.
+  const auto depth_of = [&](const cv::Point2f& p, const cv::Point2f& q) {
+    const double d = p.x - q.x - offset;
+    if (std::abs(q.y - p.y) > kRowTolerance || d <= 0) return 0.0;
+    const double Z = f * baseline_mm_ / d;
+    return Z < params_.min_depth_mm || Z > params_.max_depth_mm ? 0.0 : Z;
+  };
+  const auto in_color = [&](const cv::Point2f& p, double Z) {
+    const cv::Vec3d q = R_rect_to_color_ * cv::Vec3d((p.x - cx) * Z / f, (p.y - cy) * Z / f, Z) + T_rect_to_color_;
+    return cv::Point3f(static_cast<float>(q[0]), static_cast<float>(q[1]), static_cast<float>(q[2]));
+  };
+
+  std::vector<cv::Point3f> out;
+  const auto rl = rectify(bright_blobs(l), K_l_, D_l_, R1_, P1_), rr = rectify(bright_blobs(r), K_r_, D_r_, R2_, P2_);
   for (const auto& p : rl) {
     int match = -1, candidates = 0;
     double best = kRowTolerance;
     for (std::size_t j = 0; j < rr.size(); ++j) {
-      const double dy = std::abs(rr[j].y - p.y), d = p.x - rr[j].x - offset;
-      if (dy > kRowTolerance || d <= 0) continue;
-      const double Z = f * baseline_mm_ / d;
-      if (Z < params_.min_depth_mm || Z > params_.max_depth_mm) continue;
+      if (depth_of(p, rr[j]) == 0) continue;
       ++candidates;
-      if (dy <= best) best = dy, match = static_cast<int>(j);
+      if (const double dy = std::abs(rr[j].y - p.y); dy <= best) best = dy, match = static_cast<int>(j);
     }
-    if (candidates != 1) continue;  // ambiguous rows are skipped rather than guessed
-    const double Z = f * baseline_mm_ / (p.x - rr[match].x - offset);
-    const cv::Vec3d q = R_rect_to_color_ * cv::Vec3d((p.x - cx) * Z / f, (p.y - cy) * Z / f, Z) + T_rect_to_color_;
-    out.emplace_back(static_cast<float>(q[0]), static_cast<float>(q[1]), static_cast<float>(q[2]));
+    if (candidates == 1) out.push_back(in_color(p, depth_of(p, rr[match])));  // ambiguous rows are skipped rather than guessed
   }
   // A marker can split into two blobs (seen ~2.5 mm apart on hardware); real
   // markers are further apart, so points within 4 mm are averaged into one.
@@ -610,6 +619,34 @@ std::vector<cv::Point3f> StereoDepth::markers_in_color(const cv::Mat& ir_left, c
     for (std::size_t j = i + 1; j < out.size(); ++j)
       if (!used[j] && cv::norm(out[j] - out[i]) < 4.0f) sum += out[j], ++n, used[j] = true;
     merged.push_back(sum * (1.0f / static_cast<float>(n)));
+  }
+  if (!params_.faint_markers) return merged;
+
+  // One camera has to see a marker well, the other just has to show a spot there.
+  constexpr int kFaint = 9;
+  const auto well = [](const detail::Spot& s) { return s.above >= 40 && s.narrow >= 5; };
+  const auto sl = detail::lone_spots(l, kFaint), sr = detail::lone_spots(r, kFaint);
+  const auto places = [](const std::vector<detail::Spot>& spots) {
+    std::vector<cv::Point2f> p;
+    for (const auto& s : spots) p.push_back(s.at);
+    return p;
+  };
+  const auto pl = rectify(places(sl), K_l_, D_l_, R1_, P1_), pr = rectify(places(sr), K_r_, D_r_, R2_, P2_);
+  std::vector<int> of_left(pl.size(), 0), of_right(pr.size(), 0);  // how many each may belong to
+  std::vector<std::pair<std::size_t, std::size_t>> pairs;
+  for (std::size_t i = 0; i < pl.size(); ++i)
+    for (std::size_t j = 0; j < pr.size(); ++j) {
+      if (!(well(sl[i]) || well(sr[j])) || std::max(sl[i].wide, sr[j].wide) > 2.2f * std::min(sl[i].wide, sr[j].wide)) continue;
+      if (depth_of(pl[i], pr[j]) == 0) continue;
+      ++of_left[i], ++of_right[j];
+      pairs.emplace_back(i, j);
+    }
+  const std::size_t known = merged.size();
+  for (const auto& [i, j] : pairs) {
+    if (of_left[i] != 1 || of_right[j] != 1) continue;
+    const cv::Point3f p = in_color(pl[i], depth_of(pl[i], pr[j]));
+    const auto near = [&](const cv::Point3f& q) { return cv::norm(q - p) < 8; };
+    if (std::none_of(merged.begin(), merged.begin() + static_cast<std::ptrdiff_t>(known), near)) merged.push_back(p);
   }
   return merged;
 }

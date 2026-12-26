@@ -32,7 +32,8 @@
 // as the sensor measures them, or with --natural-colours corrected (sRGB) by what
 // load_color_correction finds with --calib, else by the usual white balance.
 // OUT_DIR/m_NNNNN.txt lists retro-reflective markers, one "x y z" (mm) per
-// line in the same upright camera frame (not with --no-markers). OUT_DIR/intrinsics.txt holds "fx fy cx cy width height" for those images
+// line in the same upright camera frame (not with --no-markers; more of them
+// with --faint-markers, DepthParams::faint_markers). OUT_DIR/intrinsics.txt holds "fx fy cx cy width height" for those images
 // and is written first; OUT_DIR/done is written last. Live frames appear
 // while scanning (the depth image is renamed into place last), so a reader
 // can follow the directory. Live mode reads the calibration from the scanner
@@ -717,6 +718,7 @@ int main(int argc, char** argv) {
     }
     else if (a == "--single-pass") params.stretches = {1.0};
     else if (a == "--refine") params.refine = true;
+    else if (a == "--faint-markers") params.faint_markers = true;
     else if (a == "--backend" && i + 1 < argc) {
       const auto b = parse_match_backend(argv[++i]);
       if (!b) {
@@ -733,7 +735,7 @@ int main(int argc, char** argv) {
   }
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
-                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] [--natural-colours] [--buttons] [--light dim|normal|bright] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
+                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR] [--exstar-lighting] [--no-markers] [--faint-markers] [--natural-colours] [--buttons] [--light dim|normal|bright] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
                  "       depth: [--range close|normal|far] [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;

@@ -101,6 +101,13 @@ struct DepthParams {
   // a third or less for a sixth of the depth, mostly wrong or on black surfaces.
   // It takes time, most of all on the CPU.
   bool refine = false;
+  // Also find markers that only one of the IR cameras sees well: at less than
+  // about 40 degrees to the surface they are on, they are faint and thin in the
+  // other. On a recorded scan of a box on a turntable with markers, from that
+  // side, it found 4.8 of them per frame (3 or more in 88% of the frames) where
+  // there were none without it, and 0.8 false ones instead of 0.3. Only spots with
+  // nothing bright around them count, so markers on speckle need to be seen well.
+  bool faint_markers = false;
   // How many rows the right rectified image lies below the left one, in native
   // rectified pixels, where the calibration no longer fits the cameras.
   // Matching searches along rows, so it needs this below ~1 px: one scanner's
@@ -166,7 +173,8 @@ class StereoDepth {
   cv::Mat undistort_color(const cv::Mat& bgr) const;
   // Retro-reflective markers: bright round blobs found in both full-resolution
   // IR images, matched along rectified rows and triangulated. Points are in
-  // millimetres in the undistorted colour frame, like depth_in_color.
+  // millimetres in the undistorted colour frame, like depth_in_color. With
+  // DepthParams::faint_markers it is enough if one of the cameras sees them well.
   std::vector<cv::Point3f> markers_in_color(const cv::Mat& ir_left, const cv::Mat& ir_right) const;
 
  private:
