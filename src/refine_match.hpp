@@ -24,6 +24,7 @@ struct RefineConfig {
   double near_disparity = 0;
   double offset = 0;
   double min_variance = 4;  // grey levels squared; less is too dark or plain to fit
+  bool sharp_edges = false;  // the middle of the window must fit too, see fits_in_the_middle
 };
 
 template <class T>
@@ -36,6 +37,43 @@ struct ImageView {
 
 // Disparity change per pixel a surface can have: -2 is 3x wider in the right view.
 EINSTAR_HOST_DEVICE inline bool slope_in_range(double slope) { return slope > -2 && slope < 0.8; }
+
+// Just past the edge of a surface half of the window still shows it, and fits
+// as a whole. There the detail (weighted by its gradient) lies to one side of the
+// window, and the middle alone, which shows what is behind, does not fit.
+// energy: sum of the squared gradients of the left window at the offsets of
+// refine_match; variance: of its grey levels.
+EINSTAR_HOST_DEVICE inline bool fits_in_the_middle(const ImageView<std::uint8_t>& left,
+                                                   const ImageView<std::uint8_t>& right, int x, int y, int reach,
+                                                   int step, double d, double di, double dj, double energy,
+                                                   double variance) {
+  constexpr double kLopsided = 3;  // px off the middle; it is about 3.5 at a straight edge
+  constexpr int kMiddle = 2;       // 5 x 5 pixels
+  constexpr double kMinScore = 0.9, kMinVariance = 0.05;  // the latter as a share of the whole window's
+  double off_i = 0, off_j = 0;
+  for (int j = -reach; j <= reach; j += step) {
+    const std::uint8_t* row = left.row(y + j) + x;
+    for (int i = -reach; i <= reach; i += step) {
+      const double g = 0.5 * (row[i + 1] - row[i - 1]);
+      off_i += g * g * i, off_j += g * g * j;
+    }
+  }
+  if (off_i * off_i + off_j * off_j <= kLopsided * kLopsided * energy * energy) return true;
+  double lsum = 0, lsquare = 0, rsum = 0, rsquare = 0, cross = 0;
+  constexpr int n = (2 * kMiddle + 1) * (2 * kMiddle + 1);
+  for (int j = -kMiddle; j <= kMiddle; ++j)
+    for (int i = -kMiddle; i <= kMiddle; ++i) {
+      const float at = static_cast<float>(x - d - dj * j + i * (1 - di));
+      if (!(at >= 0 && at < right.cols - 1)) return false;  // the last step can have changed the slopes
+      const int c = static_cast<int>(at);
+      const double t = at - static_cast<float>(c);
+      const double l = left.row(y + j)[x + i], r = right.row(y + j)[c] * (1 - t) + right.row(y + j)[c + 1] * t;
+      lsum += l, lsquare += l * l, rsum += r, rsquare += r * r, cross += l * r;
+    }
+  const double lvariance = lsquare / n - lsum * lsum / n / n, rvariance = rsquare / n - rsum * rsum / n / n;
+  return lvariance >= kMinVariance * variance &&
+         cross / n - lsum * rsum / n / n > kMinScore * std::sqrt(lvariance * rvariance);
+}
 
 // Refined disparity of the match at (u, v) of disp, in disp's pixels. Returns
 // false if the match does not fit.
@@ -129,6 +167,7 @@ EINSTAR_HOST_DEVICE inline bool refine_match(const ImageView<std::uint8_t>& left
     if (std::fabs(step) < kDone) break;
   }
   if (score < config.min_score) return false;
+  if (config.sharp_edges && !fits_in_the_middle(left, right, x, y, reach, kStep, d, di, dj, h00, variance)) return false;
   // The window is centred on the nearest full pixel.
   refined = static_cast<float>((d + di * (u * config.native - x) + dj * (v * config.native - y)) / config.native);
   return true;

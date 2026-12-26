@@ -101,6 +101,12 @@ struct DepthParams {
   // a third or less for a sixth of the depth, mostly wrong or on black surfaces.
   // It takes time, most of all on the CPU.
   bool refine = false;
+  // With refine: also drop matches just past the edge of a surface, where the
+  // window still shows some of it. Matching makes surfaces wider by about half
+  // its window: against the outline in the colour image of a recorded box they
+  // were 2.7 px too wide, and 0.9 px with this. Of a small object with much
+  // detail it cost 12% of the depth, most of it at edges.
+  bool sharp_edges = false;
   // Also find markers that only one of the IR cameras sees well: at less than
   // about 40 degrees to the surface they are on, they are faint and thin in the
   // other. On a recorded scan of a box on a turntable with markers, from that
