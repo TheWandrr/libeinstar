@@ -13,12 +13,18 @@ namespace einstar::detail {
 namespace {
 
 __global__ void refine_kernel(ImageView<std::uint8_t> left, ImageView<std::uint8_t> right, ImageView<float> disp,
-                              float* out, RefineConfig config) {
+                              RefinedMatch* out, RefineConfig config) {
   const int u = blockIdx.x * blockDim.x + threadIdx.x, v = blockIdx.y * blockDim.y + threadIdx.y;
   if (u >= disp.cols || v >= disp.rows) return;
-  float refined;
-  if (!refine_match(left, right, disp, config, u, v, refined)) refined = -INFINITY;
+  RefinedMatch refined;
+  if (!refine_match(left, right, disp, config, u, v, refined)) refined = {-INFINITY, 0, 0, 0};
   out[static_cast<size_t>(v) * disp.cols + u] = refined;
+}
+
+__global__ void pick_kernel(ImageView<RefinedMatch> matches, ImageView<RefinedMatch> smaller, float* out, RefineConfig config) {
+  const int u = blockIdx.x * blockDim.x + threadIdx.x, v = blockIdx.y * blockDim.y + threadIdx.y;
+  if (u >= matches.cols || v >= matches.rows) return;
+  out[static_cast<size_t>(v) * matches.cols + u] = config.sharp_edges ? best_around(matches, smaller, config, u, v) : matches.row(v)[u].disparity;
 }
 
 void check(cudaError_t e, const char* what) {
@@ -60,14 +66,22 @@ void cuda_refine_run(const ImageView<std::uint8_t>& left, const ImageView<std::u
   static std::mutex mutex;
   static DeviceImage<std::uint8_t> l, r;
   static DeviceImage<float> start, result;
+  static DeviceImage<RefinedMatch> matches, small;
   std::lock_guard<std::mutex> lock(mutex);
   cudaGetLastError();  // forget errors of other CUDA users
   const auto lv = l.upload(left);
   const auto rv = r.upload(right);
   const auto sv = start.upload(disp);
   result.resize(disp.cols, disp.rows);
+  const auto mv = matches.resize(disp.cols, disp.rows);
   const dim3 block(16, 8), grid((disp.cols + 15) / 16, (disp.rows + 7) / 8);
-  refine_kernel<<<grid, block>>>(lv, rv, sv, result.data, config);
+  refine_kernel<<<grid, block>>>(lv, rv, sv, matches.data, config);
+  auto small_view = mv;
+  if (config.sharp_edges) {
+    small_view = small.resize(disp.cols, disp.rows);
+    refine_kernel<<<grid, block>>>(lv, rv, sv, small.data, smaller_windows(config));
+  }
+  pick_kernel<<<grid, block>>>(mv, small_view, result.data, config);
   check(cudaGetLastError(), "launch");
   check(cudaMemcpy2D(out, out_step * sizeof(float), result.data, disp.cols * sizeof(float), disp.cols * sizeof(float),
                      disp.rows, cudaMemcpyDeviceToHost),

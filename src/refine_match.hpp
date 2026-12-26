@@ -24,7 +24,10 @@ struct RefineConfig {
   double near_disparity = 0;
   double offset = 0;
   double min_variance = 4;  // grey levels squared; less is too dark or plain to fit
-  bool sharp_edges = false;  // the middle of the window must fit too, see fits_in_the_middle
+  bool sharp_edges = false;  // the middle of the window must fit too, see fits_in_the_middle; and see best_around:
+  int small_half = 4;        // `half` of the smaller windows
+  float better = 0.03f;      // correlation a smaller window must have more to be taken, or noise decides
+  float apart = 0.5f;        // pixels of the disparity image it may differ, or it is another surface
 };
 
 template <class T>
@@ -47,7 +50,7 @@ EINSTAR_HOST_DEVICE inline bool fits_in_the_middle(const ImageView<std::uint8_t>
                                                    const ImageView<std::uint8_t>& right, int x, int y, int reach,
                                                    int step, double d, double di, double dj, double energy,
                                                    double variance) {
-  constexpr double kLopsided = 3;  // px off the middle; it is about 3.5 at a straight edge
+  const double lopsided = 0.5 * reach;  // px off the middle; it is about 0.6 of the reach at a straight edge
   constexpr int kMiddle = 2;       // 5 x 5 pixels
   constexpr double kMinScore = 0.9, kMinVariance = 0.05;  // the latter as a share of the whole window's
   double off_i = 0, off_j = 0;
@@ -58,7 +61,7 @@ EINSTAR_HOST_DEVICE inline bool fits_in_the_middle(const ImageView<std::uint8_t>
       off_i += g * g * i, off_j += g * g * j;
     }
   }
-  if (off_i * off_i + off_j * off_j <= kLopsided * kLopsided * energy * energy) return true;
+  if (off_i * off_i + off_j * off_j <= lopsided * lopsided * energy * energy) return true;
   double lsum = 0, lsquare = 0, rsum = 0, rsquare = 0, cross = 0;
   constexpr int n = (2 * kMiddle + 1) * (2 * kMiddle + 1);
   for (int j = -kMiddle; j <= kMiddle; ++j)
@@ -75,15 +78,25 @@ EINSTAR_HOST_DEVICE inline bool fits_in_the_middle(const ImageView<std::uint8_t>
          cross / n - lsum * rsum / n / n > kMinScore * std::sqrt(lvariance * rvariance);
 }
 
-// Refined disparity of the match at (u, v) of disp, in disp's pixels. Returns
-// false if the match does not fit.
+inline RefineConfig smaller_windows(RefineConfig config) {
+  config.half = config.small_half;
+  return config;
+}
+
+// A refined match: its disparity in the pixels of the disparity image (-infinity: none), how
+// that changes per pixel to the right and down, and the correlation reached.
+struct RefinedMatch {
+  float disparity, di, dj, score;
+};
+
+// Refines the match at (u, v) of disp. Returns false if the match does not fit.
 //
 // Finds by least squares the shift d + di * i + dj * j that makes the right
 // window look like the left one at offsets (i, j), whatever the two windows'
 // brightness and contrast.
 EINSTAR_HOST_DEVICE inline bool refine_match(const ImageView<std::uint8_t>& left, const ImageView<std::uint8_t>& right,
                                              const ImageView<float>& disp, const RefineConfig& config, int u, int v,
-                                             float& refined) {
+                                             RefinedMatch& refined) {
   constexpr int kStep = 2;   // speckle dots are 3-4 px wide: every 2nd pixel holds about all there is
   constexpr int kSlope = 4;  // disparity pixels to each side for the first slope
   constexpr int kMaxIterations = 6;
@@ -169,8 +182,30 @@ EINSTAR_HOST_DEVICE inline bool refine_match(const ImageView<std::uint8_t>& left
   if (score < config.min_score) return false;
   if (config.sharp_edges && !fits_in_the_middle(left, right, x, y, reach, kStep, d, di, dj, h00, variance)) return false;
   // The window is centred on the nearest full pixel.
-  refined = static_cast<float>((d + di * (u * config.native - x) + dj * (v * config.native - y)) / config.native);
+  refined = {static_cast<float>((d + di * (u * config.native - x) + dj * (v * config.native - y)) / config.native),
+             static_cast<float>(di), static_cast<float>(dj), static_cast<float>(score)};
   return true;
+}
+
+// The disparity at (u, v). A window across the edge between two faces rounds the edge off, and
+// fits badly; a smaller one around the pixel may lie on a single face. It is taken where it
+// fits clearly better: elsewhere it only has more noise.
+// matches: by the full window. smaller: by the smaller one.
+EINSTAR_HOST_DEVICE inline float best_around(const ImageView<RefinedMatch>& matches, const ImageView<RefinedMatch>& smaller,
+                                             const RefineConfig& config, int u, int v) {
+  const RefinedMatch own = matches.row(v)[u];
+  float disparity = own.disparity, best = own.score + config.better;
+  if (!(own.disparity > -1e6f)) return disparity;
+  for (int dv = -1; dv <= 1; ++dv)
+    for (int du = -1; du <= 1; ++du) {
+      if (u + du < 0 || v + dv < 0 || u + du >= matches.cols || v + dv >= matches.rows) continue;
+      const RefinedMatch& other = smaller.row(v + dv)[u + du];
+      if (!(other.disparity > -1e6f && other.score > best)) continue;
+      const float at = other.disparity - other.di * du - other.dj * dv;
+      if (std::fabs(at - own.disparity) > config.apart) continue;
+      best = other.score, disparity = at;
+    }
+  return disparity;
 }
 
 }  // namespace einstar::detail

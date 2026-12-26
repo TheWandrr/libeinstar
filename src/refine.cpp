@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 #ifdef EINSTAR_WITH_CUDA
 #include "refine_cuda.hpp"
@@ -24,12 +25,24 @@ void refine_disparity(const cv::Mat& left, const cv::Mat& right, cv::Mat& disp, 
     throw std::runtime_error("einstar: built without CUDA");
 #endif
   }
+  std::vector<RefinedMatch> matches[2];
+  const auto match = [&](std::vector<RefinedMatch>& out, const RefineConfig& with) {
+    out.resize(static_cast<std::size_t>(disp.cols) * disp.rows);
+    cv::parallel_for_({0, disp.rows}, [&](const cv::Range& range) {
+      for (int v = range.start; v < range.end; ++v)
+        for (int u = 0; u < disp.cols; ++u) {
+          RefinedMatch& m = out[static_cast<std::size_t>(v) * disp.cols + u];
+          if (!refine_match(l, r, s, with, u, v, m)) m = {-std::numeric_limits<float>::infinity(), 0, 0, 0};
+        }
+    });
+    return ImageView<RefinedMatch>{out.data(), disp.cols, disp.cols, disp.rows};
+  };
+  const auto full = match(matches[0], config);
+  const auto smaller = config.sharp_edges ? match(matches[1], smaller_windows(config)) : full;
   cv::parallel_for_({0, disp.rows}, [&](const cv::Range& range) {
-    for (int v = range.start; v < range.end; ++v) {
-      float* out = disp.ptr<float>(v);
+    for (int v = range.start; v < range.end; ++v)
       for (int u = 0; u < disp.cols; ++u)
-        if (!refine_match(l, r, s, config, u, v, out[u])) out[u] = -std::numeric_limits<float>::infinity();
-    }
+        disp.at<float>(v, u) = config.sharp_edges ? best_around(full, smaller, config, u, v) : full.row(v)[u].disparity;
   });
 }
 

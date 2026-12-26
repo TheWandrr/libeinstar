@@ -1,5 +1,6 @@
 // How far measured surface goes past its edge: a speckled board in front of
 // something dark that shows no speckle, with DepthParams::sharp_edges and without.
+// And how much the edge between two faces is rounded off.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -34,6 +35,28 @@ cv::Mat render(const cv::Mat& texture, double tx, cv::RNG& rng) {
       const bool on = kBoard.contains(cv::Point2d(x, y));
       mapx.at<float>(v, u) = on ? static_cast<float>(x * 10 + texture.cols / 2.0) : -100;
       mapy.at<float>(v, u) = on ? static_cast<float>(y * 10 + texture.rows / 2.0) : -100;
+    }
+  cv::remap(texture, fine, mapx, mapy, cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(8));
+  cv::resize(fine, img, {W, H}, 0, 0, cv::INTER_AREA);
+  rng.fill(noise, cv::RNG::NORMAL, 0, 1.5);
+  cv::add(img, noise, sum, cv::noArray(), CV_8U);
+  return sum;
+}
+
+// Two faces that meet in a vertical edge at x = 0, 90 degrees apart, nearest there.
+// A point on them is s from the edge along its face, left or right.
+cv::Mat render_faces(const cv::Mat& texture, double tx, cv::RNG& rng) {
+  constexpr int kFine = 3;
+  cv::Mat mapx(H * kFine, W * kFine, CV_32F), mapy(mapx.size(), CV_32F), fine, img, noise(H, W, CV_16S), sum;
+  for (int v = 0; v < mapx.rows; ++v)
+    for (int u = 0; u < mapx.cols; ++u) {
+      const double a = ((u + 0.5) / kFine - 0.5 - CX) / F, b = ((v + 0.5) / kFine - 0.5 - CY) / F;
+      // x = a z - tx, and z = kZ + |x|.
+      double z = (kZ - tx) / (1 - a);
+      if (a * z - tx < 0) z = (kZ + tx) / (1 + a);
+      const double x = a * z - tx, y = b * z;
+      mapx.at<float>(v, u) = static_cast<float>(x * std::sqrt(2.) * 10 + texture.cols / 2.0);
+      mapy.at<float>(v, u) = static_cast<float>(y * 10 + texture.rows / 2.0);
     }
   cv::remap(texture, fine, mapx, mapy, cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(8));
   cv::resize(fine, img, {W, H}, 0, 0, cv::INTER_AREA);
@@ -100,6 +123,34 @@ int main() {
       if (sharp && backend == MatchBackend::Cpu) on_cpu = depth;
       if (sharp && backend != MatchBackend::Cpu && cv::countNonZero(depth != on_cpu)) std::printf("FAIL: differs from the CPU\n"), ++failures;
     }
+
+  const cv::Mat left_faces = render_faces(texture, 0, rng), right_faces = render_faces(texture, -kBaseline, rng);
+  for (const auto backend : backends) {
+    double off[2] = {}, flat[2] = {};
+    for (const bool sharp : {false, true}) {
+      DepthParams p;
+      p.min_depth_mm = 170, p.max_depth_mm = 600, p.refine = true, p.sharp_edges = sharp, p.backend = backend;
+      const StereoDepth sd(m, {W, H}, p);
+      const cv::Mat depth = sd.depth_in_color(left_faces, right_faces);
+      const double fx = sd.color_K().at<double>(0, 0), cx = sd.color_K().at<double>(0, 2);
+      int n = 0, n_flat = 0;
+      for (int v = depth.rows / 4; v < depth.rows * 3 / 4; ++v)
+        for (int u = 0; u < depth.cols; ++u) {
+          const double z = depth.at<float>(v, u), a = (u - cx) / fx, x = a * z;
+          if (z <= 0 || std::abs(x) > 12) continue;
+          const double true_z = kZ / (1 - std::abs(a));
+          if (std::abs(x) < 1) off[sharp] += z - true_z, ++n;
+          else if (std::abs(x) > 5) flat[sharp] += std::abs(z - true_z), ++n_flat;
+        }
+      off[sharp] /= std::max(n, 1), flat[sharp] /= std::max(n_flat, 1);
+      std::printf("%s, sharp_edges %s: %.3f mm of the edge between two faces rounded off, %.3f mm off on them\n", to_string(backend),
+                  sharp ? "on" : "off", off[sharp], flat[sharp]);
+      if (n < 500 || n_flat < 5000) std::printf("FAIL: little depth at the edge\n"), ++failures;
+      if (sharp && backend == MatchBackend::Cpu) on_cpu = depth;
+      if (sharp && backend != MatchBackend::Cpu && cv::countNonZero(depth != on_cpu)) std::printf("FAIL: differs from the CPU\n"), ++failures;
+    }
+    if (!(off[1] < 0.7 * off[0])) std::printf("FAIL: want at least 30%% less rounded off\n"), ++failures;
+  }
   std::printf(failures ? "FAIL\n" : "PASS\n");
   return failures ? 1 : 0;
 }

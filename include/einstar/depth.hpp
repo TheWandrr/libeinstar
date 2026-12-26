@@ -106,6 +106,8 @@ struct DepthParams {
   // its window: against the outline in the colour image of a recorded box they
   // were 2.7 px too wide, and 0.9 px with this. Of a small object with much
   // detail it cost 12% of the depth, most of it at edges.
+  // It also takes a smaller window next to a pixel where that fits clearly
+  // better, which rounds the edge between two faces off less.
   bool sharp_edges = false;
   // Also find markers that only one of the IR cameras sees well: at less than
   // about 40 degrees to the surface they are on, they are faint and thin in the
