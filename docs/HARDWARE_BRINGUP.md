@@ -132,6 +132,56 @@ alignment errors add up over turns and smear the model. Rejecting large
 steps or coarse-to-fine ICP did not reduce this measurably. Accuracy
 against a measured object is not yet checked.
 
+## What `einstar-rgbd` writes
+
+Another program can follow a scan by reading the output folder of
+`einstar-rgbd OUT_DIR` while it runs, and control it with signals. The folder is
+created if needed; one that already holds `done` or `c_*.png`/`d_*.png` files is
+refused.
+
+| File | Content |
+|---|---|
+| `intrinsics.txt` | one line, `fx fy cx cy width height`, for the `c_` and `d_` images; written before the first frame |
+| `c_NNNNN.png` | colour of frame NNNNN (from 00000), BGR, 640x512, upright, undistorted |
+| `d_NNNNN.png` | its depth in the same view, uint16 in 0.1 mm, 0 = none |
+| `m_NNNNN.txt` | its retro-reflective markers, one `x y z` (mm) per line in the upright camera frame; empty if none, not written with `--no-markers` |
+| `done` | the number of frames; written when the program finishes |
+
+A frame's `d_` file is renamed into place last and in the order of the frames:
+once it is there, the `c_` and `m_` files of that frame are complete. `done` is
+also written after a live scan that failed (the exit status is then 1), but not
+if the program is killed or gives up before it starts, so watch the process as
+well.
+
+While scanning live (not with `--replay`) there are also these. Each is replaced
+as a whole (written under another name, then renamed), may be absent, and is
+removed at the end:
+
+| File | Content |
+|---|---|
+| `light.jpg` | the left infrared image at a quarter of its size, upright: grey, red where too bright for depth, blue where too dark; renewed at most 5 times a second |
+| `near` | present while the scanner is too near for depth: the distance in mm |
+| `pace` | `taken used shortened`: frame sets the scanner took, sets worked on, and how often the second matching stretch was left out to keep up; renewed about every 0.3 s |
+
+With `--buttons` the START/STOP button starts, pauses and continues the scan,
+and finishes it when held. Then there are also:
+
+| File | Content |
+|---|---|
+| `state` | `ready`, `scanning` or `paused` (`finished` for a moment at the end); also printed to standard output |
+| `now_c.png`, `now_d.png` | what the scanner sees while nothing is kept (before the start and during a pause), in the format of `c_` and `d_` |
+
+They are removed at the end. `--seconds` counts from the first frame that is
+kept.
+
+Signals:
+
+- `SIGUSR1` does the same as a short press of the button, and only with
+  `--buttons`. Like the button, a second one within 0.6 s is ignored. Send it
+  only after `state` has appeared.
+- `SIGINT` (Ctrl-C) or `SIGTERM` finishes the scan: frames being worked on are
+  completed, the lights are turned off and `done` is written.
+
 ## If something fails
 
 | Symptom | Likely cause | Where to look |

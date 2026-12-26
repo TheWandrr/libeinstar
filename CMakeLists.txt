@@ -136,6 +136,7 @@ if(EINSTAR_BUILD_TOOLS)
       target_link_libraries(einstar-calibrate PRIVATE opencv_highgui)
       target_compile_definitions(einstar-calibrate PRIVATE EINSTAR_HAS_WINDOWS)
     endif()
+    install(TARGETS einstar-rgbd einstar-calibrate einstar-depth RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif()
 endif()
 
