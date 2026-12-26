@@ -74,6 +74,7 @@ For NVIDIA GPUs add `-DEINSTAR_WITH_CUDA=ON`; it needs the CUDA toolkit
 (`-DCMAKE_CUDA_COMPILER=/path/to/nvcc` if `nvcc` is not in `PATH`). If
 [libSGM](https://github.com/fixstars/libSGM) is found (`-DLIBSGM_ROOT=...`), it
 is built in as well, as `--backend cuda`; its depth differs from the others'.
+CUDA 13 no longer supports GPUs before Turing: use CUDA 12 with those.
 
 For RTAB-Map, add `-DEINSTAR_BUILD_RTABMAP=ON`. That builds against an
 RTAB-Map that already contains `CameraEinstar` (the proposed upstream patch,
