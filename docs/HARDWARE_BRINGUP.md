@@ -167,6 +167,7 @@ removed at the end:
 | File | Content |
 |---|---|
 | `light.jpg` | the left infrared image at a quarter of its size, upright: grey, red where too bright for depth, blue where too dark; renewed at most 5 times a second |
+| `light2.jpg` | the same of the right infrared camera, written just before it |
 | `near` | present while the scanner is too near for depth: the distance in mm |
 | `pace` | `taken used shortened`: frame sets the scanner took, sets worked on, and how often the second matching stretch was left out to keep up; renewed about every 0.3 s |
 

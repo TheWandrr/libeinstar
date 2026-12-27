@@ -13,7 +13,7 @@
 //
 // --light dim|normal|bright|object sets how bright the exposure control makes the
 // picture for depth: bright for dark things among light ones, dim for gloss and
-// metal, object (experimental) for something that fills little of the picture,
+// metal, object for something that fills little of the picture,
 // before a dark background (exposure_for). both (experimental) takes turns, a few
 // frames each: object for what is pale, bright for what is dark or steep. Exposures
 // in microseconds (--light 1500,6000) take turns as well, and stay as they are.
@@ -55,6 +55,8 @@
 //
 // While scanning live, OUT_DIR/light.jpg shows how the infrared light falls on
 // the scene now: red where it is too bright for depth, blue where too dark.
+// That is what the left camera sees. OUT_DIR/light2.jpg is the same for the
+// right one, for something that hides or dazzles one of them only.
 // OUT_DIR/near is there while the scanner is too near for depth, with the
 // distance in mm.
 // Several frames are worked on at once. When that is not fast enough for the
@@ -298,7 +300,7 @@ class Writer {
       << (cy + 0.5) / 2 - 0.5 << ' ' << kWidth / 2 << ' ' << kHeight / 2 << '\n';
   }
 
-  // Keep light.jpg up to date (see light_view).
+  // Keep light.jpg and light2.jpg up to date (see light_view).
   void show_light() { light_ = true; }
   // See StereoDepth::Hurried.
   void hurry_when(StereoDepth::Hurried hurried) { hurried_ = std::move(hurried); }
@@ -331,7 +333,7 @@ class Writer {
           markers << -p.x << ' ' << -p.y << ' ' << p.z << '\n';
       }
     });
-    if (light_) draw_light(left);
+    if (light_) draw_light(left, right);
     const cv::Mat depth_mm = depth->depth_in_color(left, right, hurried_);
     cv::Mat d16, d;
     depth_mm.convertTo(d16, CV_16U, 10.0);
@@ -371,7 +373,7 @@ class Writer {
   void finish() {
     std::error_code ec;
     if (drawing_.valid()) drawing_.wait();
-    for (const char* name : {"now_c.png", "now_d.png", "light.jpg", "near", "pace"}) fs::remove(dir_ / name, ec);
+    for (const char* name : {"now_c.png", "now_d.png", "light.jpg", "light2.jpg", "near", "pace"}) fs::remove(dir_ / name, ec);
     std::ofstream(dir_ / "done") << count() << '\n';
   }
 
@@ -404,21 +406,24 @@ class Writer {
     return distance > 0 ? distance : near_mm_;
   }
 
-  // `ir` in calibration orientation. Now and then is enough to look at.
+  // Both in calibration orientation. Now and then is enough to look at.
   // No frame waits for it.
-  void draw_light(const cv::Mat& ir) {
+  void draw_light(const cv::Mat& left, const cv::Mat& right) {
     const std::unique_lock<std::mutex> lock(light_mutex_, std::try_to_lock);
     const auto now = std::chrono::steady_clock::now();
     if (!lock || now - lit_ < std::chrono::milliseconds(200)) return;
     if (drawing_.valid() && drawing_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
     lit_ = now;
-    drawing_ = std::async(std::launch::async, [this, ir] {
-      cv::Mat upright;
-      cv::rotate(light_view(ir).picture, upright, cv::ROTATE_180);
-      const fs::path tmp = dir_ / ".light_tmp.jpg";
-      if (cv::imwrite(tmp.string(), upright, {cv::IMWRITE_JPEG_QUALITY, 90})) {
-        std::error_code ec;
-        fs::rename(tmp, dir_ / "light.jpg", ec);
+    drawing_ = std::async(std::launch::async, [this, left, right] {
+      // The left one last: when it is new, so is the other.
+      for (const auto& [ir, name] : {std::pair{right, "light2.jpg"}, std::pair{left, "light.jpg"}}) {
+        cv::Mat upright;
+        cv::rotate(light_view(ir).picture, upright, cv::ROTATE_180);
+        const fs::path tmp = dir_ / ".light_tmp.jpg";
+        if (cv::imwrite(tmp.string(), upright, {cv::IMWRITE_JPEG_QUALITY, 90})) {
+          std::error_code ec;
+          fs::rename(tmp, dir_ / name, ec);
+        }
       }
     });
   }
