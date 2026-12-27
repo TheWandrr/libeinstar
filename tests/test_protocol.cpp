@@ -198,6 +198,111 @@ TEST(auto_exposure_for_dark_and_for_shiny_things) {
   CHECK(!exposure_for("purple").has_value());
 }
 
+// An infrared image of 1280 x 1024: dark, with a speckled square surface and small round
+// markers, all as bright as `exposure` makes them.
+static std::vector<std::uint8_t> small_object(double exposure, std::size_t side, int markers) {
+  std::vector<std::uint8_t> image(1280 * 1024, 10);
+  const auto lit = [&](double per_us) { return static_cast<std::uint8_t>(std::min(255.0, 10 + per_us * exposure)); };
+  for (std::size_t y = 0; y < side; ++y)
+    for (std::size_t x = 0; x < side; ++x)
+      image[(400 + y) * 1280 + 500 + x] = lit(0.03 + 0.05 * static_cast<double>((x * 7 + y * 13) % 17) / 16);
+  for (int m = 0; m < markers; ++m)
+    for (std::size_t y = 0; y < 16; ++y)
+      for (std::size_t x = 0; x < 16; ++x) image[(100 + y) * 1280 + 40 + 90 * static_cast<std::size_t>(m) + x] = lit(1.0);
+  return image;
+}
+
+TEST(auto_exposure_for_an_object_that_fills_little_of_the_image) {
+  const AutoExposure normal, object(*exposure_for("object"));
+  // The surface fills 0.8 % of the image: at 5000 us much of it is saturated.
+  const auto image = small_object(5000, 100, 0);
+  CHECK(std::count(image.begin(), image.end(), 255) > 2000);
+  CHECK(normal.update(image, 5000) > 5000u);  // sees the dark background
+  CHECK(object.update(image, 5000) < 5000u);
+  // Markers alone say nothing, however bright: as with the whole image.
+  CHECK(object.update(small_object(3000, 0, 12), 3000) == normal.update(small_object(3000, 0, 12), 3000));
+  // It settles from either side, with the surface bright but not saturated, markers or not.
+  for (std::uint32_t start : {300u, 6000u})
+    for (int markers : {0, 12}) {
+      std::uint32_t us = start;
+      int steps = 0;
+      for (; steps < 30; ++steps) {
+        const auto next = object.update(small_object(us, 160, markers), us);
+        if (!next) break;
+        us = *next;
+      }
+      CHECK(steps < 20);
+      CHECK(us > 2000 && us < 4000);
+    }
+  // Images too small for a tile, or empty ones, do no harm.
+  CHECK(!object.update(std::vector<std::uint8_t>(100, 220), 1000).has_value());
+  CHECK(!object.update(std::vector<std::uint8_t>(), 1000).has_value());
+}
+
+TEST(light_levels_by_name_or_as_exposures) {
+  CHECK(light_levels("normal")->controls.size() == 1 && light_levels("normal")->fixed_us.empty());
+  CHECK(light_levels("both")->controls.size() == 2);
+  CHECK(light_levels("1500")->fixed_us == std::vector<std::uint32_t>({1500}));
+  CHECK(light_levels("1500,6000")->fixed_us == std::vector<std::uint32_t>({1500, 6000}));
+  for (const char* wrong : {"", "purple", "1500,", ",1500", "1500;6000", "100", "7000", "-5", "1500 ", "300,300,300,300,300,300,300,300,300"})
+    CHECK(!light_levels(wrong).has_value());
+}
+
+TEST(one_light_level_is_the_plain_control) {
+  const AutoExposure plain;
+  ExposureTurns turns(*light_levels("normal"), 4000);
+  std::uint32_t us = 4000;
+  for (int i = 0; i < 40; ++i) {
+    const std::vector<std::uint8_t> image(10000, static_cast<std::uint8_t>(std::min(255.0, 10 + 0.09 * us)));
+    const auto wanted = plain.update(image, image, us);
+    CHECK(turns.after(image, image) == wanted);
+    if (wanted) us = *wanted;
+  }
+}
+
+TEST(fixed_light_levels_take_turns) {
+  ExposureTurns turns(*light_levels("1500,6000"), 4000);
+  const std::vector<std::uint8_t> image(10000, 255);  // they stay as they are, whatever is seen
+  std::vector<std::uint32_t> set;
+  std::uint32_t us = 4000;
+  for (int i = 0; i < 24; ++i) {
+    if (const auto next = turns.after(image, image)) us = *next;
+    set.push_back(us);
+  }
+  for (std::size_t i = 0; i + 8 < set.size(); ++i) CHECK(set[i] == set[i + 8]);
+  CHECK(std::count(set.begin(), set.end(), 1500u) == 12);
+  std::size_t shortest = 99, length = 1;
+  for (std::size_t i = 1; i < set.size(); ++i) {
+    if (set[i] == set[i - 1]) { ++length; continue; }
+    if (i > 4) shortest = std::min(shortest, length);
+    length = 1;
+  }
+  CHECK(shortest >= 4);  // no flicker
+}
+
+TEST(two_light_levels_settle_apart) {
+  // A pale surface and a dark one, seven times darker; a new exposure shows two images late.
+  ExposureTurns turns(*light_levels("both"), 4000);
+  std::vector<std::uint32_t> us(3, 4000);
+  std::uint32_t low = 0, high = 0;
+  for (int i = 0; i < 400; ++i) {
+    std::vector<std::uint8_t> image(1280 * 1024, 10);
+    const double shown = us[us.size() - 3];
+    for (std::size_t y = 0; y < 1024; ++y)
+      for (std::size_t x = 0; x < 1280; x += 1) {
+        const double speckle = 0.4 + 0.6 * static_cast<double>((x * 7 + y * 13) % 17) / 16;
+        const double back = x > 900 && x < 1100 && y > 300 && y < 500 ? 0.1 : 0.014;
+        image[y * 1280 + x] = static_cast<std::uint8_t>(std::min(255.0, 10 + back * speckle * shown));
+      }
+    const auto next = turns.after(image, image);
+    us.push_back(next ? *next : us.back());
+    if (i == 200) low = 99999, high = 0;
+    if (i > 200) low = std::min(low, us.back()), high = std::max(high, us.back());
+  }
+  CHECK(low > 1500 && low < 3000);  // the pale one is bright, not saturated
+  CHECK(high == 6000);
+}
+
 // Closed loop on a scanned object against a dark background, with a new
 // exposure only visible after a delay (as on hardware): the exposure must
 // settle and then stop changing, since every change blinks the light.

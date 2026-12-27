@@ -106,6 +106,13 @@ things, or too far away). What stays blue or red however the scanner is held
 needs matting spray. When the scanner is so near that it finds no depth, the
 lamp is red.
 
+`--light` chooses what the exposure control goes by. `normal`, the default, looks at
+the whole image. `object` looks at the lit surfaces alone, for a pale object that
+fills little of the image: it could be too bright in places without `normal`
+noticing. `both` (experimental) lets `object` and `bright` take turns, four frames
+each, for pale and dark things in one scan. Each place then gets right depth in fewer
+of the frames, so scan more slowly.
+
 The light of the room hardly matters for depth: in daylight, the
 infrared cameras saw almost nothing of it (17 of 255 at most, with a dark level
 of 12) with the scanner's own light off. Colours are another matter: there, more

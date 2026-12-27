@@ -11,9 +11,12 @@
 // Depth inside is as with the default range, but found faster, as there is
 // less to search. tools/einstar_fusion.py needs a --max-depth-mm to match.
 //
-// --light dim|normal|bright sets how bright the exposure control makes the
+// --light dim|normal|bright|object sets how bright the exposure control makes the
 // picture for depth: bright for dark things among light ones, dim for gloss and
-// metal (exposure_for).
+// metal, object (experimental) for something that fills little of the picture,
+// before a dark background (exposure_for). both (experimental) takes turns, a few
+// frames each: object for what is pale, bright for what is dark or steep. Exposures
+// in microseconds (--light 1500,6000) take turns as well, and stay as they are.
 //
 // Depth options (defaults as in DepthParams): --min-depth-mm N, --max-depth-mm N,
 // --scale S, --single-pass (match only at stretch 1), --refine
@@ -627,7 +630,7 @@ std::uint32_t trigger_period_us(unsigned infrared_per_colour) {
   return infrared_per_colour == 2 ? 59000 : 55000;
 }
 
-int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoExposureParams& light, const ScanRange* range, int seconds,
+int live(Device& dev, Writer& writer, const ScanSettings& settings, const LightLevels& light, const ScanRange* range, int seconds,
          const fs::path& dir, bool with_buttons, Between* between) {
   std::optional<ButtonWatch> buttons;
   std::atomic<bool> scanning{!with_buttons};
@@ -700,7 +703,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoEx
     stop();
     return 1;
   }
-  const AutoExposure ae(light);
+  ExposureTurns turns(light, settings.ir_exposure_us);
   std::atomic<std::uint32_t> exposure{settings.ir_exposure_us};
   if (with_buttons) buttons.emplace(dev, dir);
   std::optional<std::chrono::steady_clock::time_point> start;  // of the first frame that is kept
@@ -721,8 +724,7 @@ int live(Device& dev, Writer& writer, const ScanSettings& settings, const AutoEx
     if (set.keep && between) between->frame(kept, set.trigger);
     kept += set.keep;
     if (set.keep && !start) start = std::chrono::steady_clock::now();
-    if (auto next = ae.update(ByteView(set.ir[0].data, set.ir[0].total()), ByteView(set.ir[1].data, set.ir[1].total()),
-                              exposure)) {
+    if (auto next = turns.after(ByteView(set.ir[0].data, set.ir[0].total()), ByteView(set.ir[1].data, set.ir[1].total()))) {
       if (dev.set_exposure_us(0, *next) && dev.set_exposure_us(1, *next)) exposure = *next;
     }
     return set;
@@ -760,7 +762,7 @@ int main(int argc, char** argv) {
   int seconds = 0;
   DepthParams params;
   ScanSettings settings;
-  AutoExposureParams light;
+  LightLevels light;
   const ScanRange* range = nullptr;
   std::optional<float> min_depth, max_depth;  // given on the command line
   bool markers = true, measure_rows = true, buttons = false;
@@ -789,9 +791,9 @@ int main(int argc, char** argv) {
       }
     }
     else if (a == "--light" && i + 1 < argc) {
-      const auto p = exposure_for(argv[++i]);
+      const auto p = light_levels(argv[++i]);
       if (!p) {
-        std::fprintf(stderr, "--light %s: choose dim, normal or bright\n", argv[i]);
+        std::fprintf(stderr, "--light %s: choose dim, normal, bright, object or both, or give exposures of 200 to 6000 us\n", argv[i]);
         return 2;
       }
       light = *p;
@@ -834,7 +836,7 @@ int main(int argc, char** argv) {
   }
   if (out.empty() || (!replay_dir.empty() && calib_path.empty())) {
     std::fprintf(stderr,
-                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR [--infrared-per-colour N]] [--exstar-lighting] [--no-markers] [--faint-markers] [--natural-colours] [--buttons] [--light dim|normal|bright] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
+                 "usage: %s OUT_DIR [--calib FILE] [--seconds N] [--save-raw DIR [--infrared-per-colour N]] [--exstar-lighting] [--no-markers] [--faint-markers] [--natural-colours] [--buttons] [--light dim|normal|bright|object|both|US,US,...] | OUT_DIR --calib FILE --replay FRAME_DIR\n"
                  "       depth: [--range close|normal|far] [--min-depth-mm N] [--max-depth-mm N] [--scale S] [--single-pass] [--refine] [--sharp-edges] [--row-offset PX] [--backend B]\n",
                  argv[0]);
     return 2;
