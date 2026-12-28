@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <opencv2/calib3d.hpp>  // cv::DIST_L2 in OpenCV 5
 #include <opencv2/imgproc.hpp>
 
 namespace einstar::detail {
