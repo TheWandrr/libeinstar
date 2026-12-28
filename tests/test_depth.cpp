@@ -304,6 +304,25 @@ int main() {
   // Refinement: closer than matching alone on a slanted plane, with nearly all
   // of its depth, and nothing kept where the images do not match.
   {
+    // A surface that slants up or down: the disparity changes from row to row, as much one way as the other.
+    cv::Mat pattern(H, W, CV_8U);
+    cv::randu(pattern, 20, 235);
+    cv::GaussianBlur(pattern, pattern, {}, 1.5);
+    for (const double skew : {1.0, -1.0}) {
+      // Column u of the left image is column u - d of the right one, d = 60 + skew * (row - H / 2).
+      // The matches that it starts from come from pictures of half the size.
+      cv::Mat right, disp(H / 2, W / 2, CV_32F);
+      const cv::Matx23d to_left(1, skew, 60 - skew * (H / 2), 0, 1, 0);
+      cv::warpAffine(pattern, right, to_left, pattern.size(), cv::INTER_LINEAR | cv::WARP_INVERSE_MAP);
+      for (int v = 0; v < disp.rows; ++v) disp.row(v).setTo(30 + skew * (v + 0.25 - H / 4));
+      const cv::Rect middle(W / 4 - 50, H / 4 - 10, 100, 20);
+      detail::refine_disparity(pattern, right, disp, {});
+      const int kept = cv::countNonZero(disp(middle) > 0);
+      std::printf("refinement at %+.0f px per row: %d of %d matches kept\n", skew, kept, middle.area());
+      if (kept < 0.9 * middle.area()) { std::printf("FAIL refinement of a surface that slants up or down\n"); ++failures; }
+    }
+  }
+  {
     const double slope = 0.6;
     const cv::Mat sl = render_slanted(texture, 0, z, slope, texel);
     const cv::Mat sr = render_slanted(texture, -baseline, z, slope, texel);

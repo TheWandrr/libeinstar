@@ -40,6 +40,8 @@ struct ImageView {
 
 // Disparity change per pixel a surface can have: -2 is 3x wider in the right view.
 EINSTAR_HOST_DEVICE inline bool slope_in_range(double slope) { return slope > -2 && slope < 0.8; }
+// And per row: that has no direction in which it runs out.
+EINSTAR_HOST_DEVICE inline bool skew_in_range(double skew) { return skew > -2 && skew < 2; }
 
 // Just past the edge of a surface half of the window still shows it, and fits
 // as a whole. There the detail (weighted by its gradient) lies to one side of the
@@ -140,7 +142,7 @@ EINSTAR_HOST_DEVICE inline bool refine_match(const ImageView<std::uint8_t>& left
   }
   if (v >= kSlope && v < disp.rows - kSlope) {
     const double s = (disp.row(v + kSlope)[u] - disp.row(v - kSlope)[u]) / (2.0 * kSlope);
-    if (slope_in_range(s)) dj = s;
+    if (skew_in_range(s)) dj = s;
   }
 
   for (int it = 0;; ++it) {
@@ -176,7 +178,7 @@ EINSTAR_HOST_DEVICE inline bool refine_match(const ImageView<std::uint8_t>& left
     d += step;
     di += (c01 * b0 + c11 * b1 + c12 * b2) / det;
     dj += (c02 * b0 + c12 * b1 + c22 * b2) / det;
-    if (!(std::fabs(d - d0) < max_shift && slope_in_range(di) && slope_in_range(dj))) return false;
+    if (!(std::fabs(d - d0) < max_shift && slope_in_range(di) && skew_in_range(dj))) return false;
     if (std::fabs(step) < kDone) break;
   }
   if (score < config.min_score) return false;
