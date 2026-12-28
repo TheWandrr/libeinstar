@@ -487,7 +487,7 @@ class Writer {
       const fs::path path = raw_dir_ / name;
       if (!cv::imwrite(path.string(), cam < 2 ? s.ir[cam] : s.color))
         if (!raw_failed_.exchange(true))
-          std::fprintf(stderr, "cannot write %s: no longer saving camera images\n", path.c_str());
+          std::fprintf(stderr, "cannot write %s: no longer saving camera images\n", path.string().c_str());
     }
   }
 
@@ -551,7 +551,7 @@ int replay(Writer& writer, AlignedDepth& depth, const std::string& dir) {
   std::set<int> ids;
   for (const auto& e : fs::directory_iterator(dir)) {
     int id, cam;
-    if (std::sscanf(e.path().filename().c_str(), "frame_%d_cam%d.pgm", &id, &cam) == 2) ids.insert(id);
+    if (std::sscanf(e.path().filename().string().c_str(), "frame_%d_cam%d.pgm", &id, &cam) == 2) ids.insert(id);
   }
   // Measure the row offset first, so that it is right from the first frame on.
   for (int id : ids) {

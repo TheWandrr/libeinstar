@@ -287,7 +287,7 @@ void save_set(const fs::path& dir, const RawSet& set, int n) {
     char name[64];
     std::snprintf(name, sizeof name, "frame_%06d_cam%d.pgm", n, s);
     if (!cv::imwrite((dir / name).string(), set[static_cast<std::size_t>(s)]))
-      std::fprintf(stderr, "cannot write %s\n", (dir / name).c_str());
+      std::fprintf(stderr, "cannot write %s\n", (dir / name).string().c_str());
   }
 }
 

@@ -1,6 +1,7 @@
 #include "opening.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -42,7 +43,7 @@ cv::Mat extreme(const cv::Mat& img, const std::vector<int>& half) {
       std::size_t k = 0;
       while ((2 << k) <= 2 * half[i] + 1) ++k;
       const std::uint8_t* a = runs[k].data() + reach - half[i];
-      const std::uint8_t* b = runs[k].data() + reach + half[i] + 1 - (1 << k);
+      const std::uint8_t* b = runs[k].data() + reach + half[i] + 1 - (std::ptrdiff_t{1} << k);
       for (const int row : {y - i, y + i}) {
         if (row < 0 || row >= img.rows) continue;
         std::uint8_t* to = out.ptr<std::uint8_t>(row);
