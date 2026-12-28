@@ -123,20 +123,34 @@ void finds_the_board() {
 void calibrates() {
   const CameraModel truth = scanner();
   std::mt19937 rng(5);
-  std::normal_distribution<double> noise(0, 1);
+  // The same on every system, which std::normal_distribution is not; and one
+  // number per statement, as the order within one is the compiler's choice.
+  const auto noise = [&rng](double size) {
+    const double a = (rng() + 0.5) / 4294967296.0;
+    const double b = (rng() + 0.5) / 4294967296.0;
+    return size * std::sqrt(-2 * std::log(a)) * std::cos(2 * CV_PI * b);
+  };
+  const auto shift = [&noise](double size) {
+    const double x = noise(size);
+    const double y = noise(size);
+    return cv::Point2d(x, y);
+  };
   // As printed: the dots are a little off the grid.
   std::vector<cv::Point3d> dots;
-  for (int id = 0; id < kBoardDots; ++id)
-    dots.push_back(board_point(id) + cv::Point3d(0.1 * noise(rng), 0.1 * noise(rng), 0));
+  for (int id = 0; id < kBoardDots; ++id) {
+    const cv::Point2d off = shift(0.1);
+    dots.push_back(board_point(id) + cv::Point3d(off.x, off.y, 0));
+  }
   std::vector<BoardView> views;
   for (const double z : {240.0, 350.0, 500.0})
     for (const auto& tilt : {cv::Point2d(0, 0), {25, 0}, {-25, 0}, {0, 25}, {0, -25}}) {
-      const View v = view(z, tilt.x + noise(rng), tilt.y + noise(rng), 5 * noise(rng));
+      const cv::Point2d more = shift(1);
+      const View v = view(z, tilt.x + more.x, tilt.y + more.y, noise(5));
       BoardView seen;
       for (unsigned c = 0; c < 3; ++c) {
         const auto p = project(dots, v, truth, c);
         for (int id = 0; id < kBoardDots; ++id) {
-          const cv::Point2d q = p[static_cast<std::size_t>(id)] + cv::Point2d(0.05 * noise(rng), 0.05 * noise(rng));
+          const cv::Point2d q = p[static_cast<std::size_t>(id)] + shift(0.05);
           if (q.x > 10 && q.y > 10 && q.x < 1270 && q.y < 1014) seen[c].push_back({id, q, 0});
         }
       }
