@@ -73,6 +73,10 @@
 // kept: the lamp blinks, and OUT_DIR/now_c.png and now_d.png show what the
 // scanner sees. OUT_DIR/state holds ready, scanning or paused; the signal
 // SIGUSR1 does the same as a press.
+//
+// Another program can also ask by a file, where there are no such signals (on
+// Windows): OUT_DIR/ask with the word press, or stop to finish. It is removed
+// when it was read.
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -116,6 +120,54 @@ namespace {
 
 constexpr int kWidth = 1280, kHeight = 1024;
 std::atomic<bool> g_stop{false}, g_press{false};
+
+// Renames a file, over one of that name. Windows refuses while another program
+// reads that one, so it is tried again for a while.
+void replace_file(const fs::path& from, const fs::path& to, std::error_code& ec) {
+  fs::rename(from, to, ec);
+#ifdef _WIN32
+  for (int i = 0; ec && i < 100 && fs::exists(from); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    fs::rename(from, to, ec);
+  }
+#endif
+}
+void replace_file(const fs::path& from, const fs::path& to) {
+  std::error_code ec;
+  replace_file(from, to, ec);
+  if (ec) throw fs::filesystem_error("cannot rename", from, to, ec);
+}
+
+// Looks for OUT_DIR/ask while it lives.
+class Asked {
+ public:
+  explicit Asked(fs::path file) : file_(std::move(file)) {
+    std::error_code ec;
+    fs::remove(file_, ec);  // of an earlier run
+    thread_ = std::thread([this] { watch(); });
+  }
+  ~Asked() {
+    end_ = true;
+    thread_.join();
+  }
+
+ private:
+  void watch() {
+    while (!end_) {
+      std::string word;
+      if (std::ifstream(file_) >> word) {
+        if (word == "press") g_press = true;
+        if (word == "stop") g_stop = true;
+        std::error_code ec;
+        fs::remove(file_, ec);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
+  fs::path file_;
+  std::atomic<bool> end_{false};
+  std::thread thread_;
+};
 
 // IR pair (indexed by stream camera) and the latest raw Bayer colour frame.
 struct FrameSet {
@@ -268,7 +320,7 @@ class ButtonWatch {
   void tell() {
     std::ofstream(dir_ / ".state") << to_string(state_) << '\n';
     std::error_code ec;
-    fs::rename(dir_ / ".state", dir_ / "state", ec);
+    replace_file(dir_ / ".state", dir_ / "state", ec);
     std::printf("%s\n", to_string(state_));
     std::fflush(stdout);
   }
@@ -347,14 +399,14 @@ class Writer {
     const Written w{s.keep, static_cast<double>(cv::countNonZero(depth_mm)) / static_cast<double>(depth_mm.total()), distance};
     std::unique_lock<std::mutex> lock(mutex_);
     if (!s.keep) {
-      fs::rename(file(".now_c_%05d.png", shown), dir_ / "now_c.png");
-      fs::rename(tmp, dir_ / "now_d.png");
+      replace_file(file(".now_c_%05d.png", shown), dir_ / "now_c.png");
+      replace_file(tmp, dir_ / "now_d.png");
       return w;
     }
     // The depth image completes the set, after those of all earlier frames.
     turn_.wait(lock, [&] { return n_ == n || stopped_; });
     if (stopped_) return {};
-    fs::rename(tmp, file("d_%05d.png", n));
+    replace_file(tmp, file("d_%05d.png", n));
     ++n_;
     turn_.notify_all();
     return w;
@@ -399,7 +451,7 @@ class Writer {
     std::error_code ec;
     if (near_mm_ > 0 && near_mm_ != before) {
       std::ofstream(dir_ / ".near_tmp") << near_mm_ << '\n';
-      fs::rename(dir_ / ".near_tmp", dir_ / "near", ec);
+      replace_file(dir_ / ".near_tmp", dir_ / "near", ec);
     } else if (near_mm_ == 0 && before > 0) {
       fs::remove(dir_ / "near", ec);
     }
@@ -422,7 +474,7 @@ class Writer {
         const fs::path tmp = dir_ / ".light_tmp.jpg";
         if (cv::imwrite(tmp.string(), upright, {cv::IMWRITE_JPEG_QUALITY, 90})) {
           std::error_code ec;
-          fs::rename(tmp, dir_ / name, ec);
+          replace_file(tmp, dir_ / name, ec);
         }
       }
     });
@@ -555,7 +607,7 @@ class Pace {
     told_ = now;
     std::ofstream(dir_ / ".pace") << taken_ / every_ << ' ' << used_ << ' ' << shortened_ << '\n';
     std::error_code ec;
-    fs::rename(dir_ / ".pace", dir_ / "pace", ec);
+    replace_file(dir_ / ".pace", dir_ / "pace", ec);
   }
   void say() const {
     std::printf("the scanner took %ld frames; %ld were used, %ld of them without the second stretch\n", taken_ / every_,
@@ -870,7 +922,12 @@ int main(int argc, char** argv) {
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
+#ifdef SIGUSR1
   std::signal(SIGUSR1, [](int) { g_press = true; });
+#endif
+#ifdef SIGBREAK
+  std::signal(SIGBREAK, [](int) { g_stop = true; });
+#endif
 
   std::unique_ptr<Device> dev;
   if (replay_dir.empty()) {
@@ -933,6 +990,7 @@ int main(int argc, char** argv) {
       colors.emplace();
     }
   }
+  const Asked asked(fs::path(out) / "ask");
   Writer writer(out, *depth, colors, markers);
   if (!raw_dir.empty()) writer.save_raw_to(raw_dir);
   if (dev) writer.show_light();

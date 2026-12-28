@@ -26,7 +26,14 @@ option(EINSTAR_WITH_CUDA "Stereo matching on an NVIDIA GPU (MatchBackend::CudaSg
 find_path(LIBUSB_INCLUDE_DIR libusb.h PATH_SUFFIXES libusb-1.0 REQUIRED)
 find_library(LIBUSB_LIBRARY NAMES usb-1.0 libusb-1.0 REQUIRED)
 
-set(EINSTAR_WARNINGS -Wall -Wextra -Wpedantic)
+if(MSVC)
+  set(EINSTAR_WARNINGS /W3)
+  # /utf-8: the sources are; the others: names and functions as elsewhere
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
+  add_compile_definitions(NOMINMAX _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
+else()
+  set(EINSTAR_WARNINGS -Wall -Wextra -Wpedantic)
+endif()
 
 # Pure protocol code: no I/O, unit-testable without hardware.
 add_library(einstar_core STATIC

@@ -8,7 +8,11 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include "einstar/color.hpp"
 
@@ -125,10 +129,18 @@ void white_balance() {
   check(!white_gain(white_patch(raw(red, 0.8, none)).rgb, white_patch(raw(red, 0, none)).rgb), "nor a red surface");
 }
 
+int process_id() {
+#ifdef _WIN32
+  return ::_getpid();
+#else
+  return ::getpid();
+#endif
+}
+
 }  // namespace
 
 int main() {
-  const fs::path dir = fs::temp_directory_path() / ("einstar-color-" + std::to_string(::getpid()));
+  const fs::path dir = fs::temp_directory_path() / ("einstar-color-" + std::to_string(process_id()));
   fs::create_directories(dir);
   corrects();
   files(dir);
