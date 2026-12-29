@@ -12,10 +12,11 @@ by or supported by SHINING 3D.
 analysis of EXStar 3.1.3 and EXStar's own runtime logs, then checked against a
 real Einstar (firmware `EinScan10_01_SC130_FX3_V2.14_FPGA_V3.7_EN`) on macOS:
 device info, calibration read, streaming, depth, live scanning in the RTAB-Map
-app and object scans fused with Open3D. Linux, Windows and other firmware
-versions are untested, and scan accuracy has not been measured against a
-reference object. See [docs/PROTOCOL.md](docs/PROTOCOL.md); every fact is tagged
-as verified on hardware, observed, derived, inferred or unknown.
+app and object scans fused with Open3D. Linux and other firmware versions are
+untested, [Windows](#windows-experimental) has never been tried with a scanner,
+and scan accuracy has not been measured against a reference object. See
+[docs/PROTOCOL.md](docs/PROTOCOL.md); every fact is tagged as verified on
+hardware, observed, derived, inferred or unknown.
 
 **Testing with a scanner?** Start with [docs/HARDWARE_BRINGUP.md](docs/HARDWARE_BRINGUP.md)
 or run `scripts/einstar-bringup.sh build`.
@@ -91,6 +92,33 @@ the identical copy in `integrations/rtabmap`.
 The upstream change itself is in `integrations/rtabmap/upstream/`, made against
 RTAB-Map master `8cd2f81`. Apply it with
 `git am integrations/rtabmap/upstream/*.patch` in an RTAB-Map checkout.
+
+### Windows (experimental)
+
+**Nobody has used this with a scanner on Windows yet.** The library and tools
+build with Visual Studio 2022 (x64), and the tests pass, in a virtual machine
+without a scanner. Whether the scanner is found, and whether USB keeps up with
+its images, is unknown. The CUDA build compiles too, but has never run on a GPU
+there.
+
+You need CMake, [libusb](https://libusb.info) and [OpenCV](https://opencv.org)
+(tried: libusb 1.0.30 and OpenCV 4.6.0, both as static libraries). In the "x64
+Native Tools Command Prompt for VS 2022", with your own paths, of which
+`OpenCV_DIR` is the folder that holds `OpenCVConfig.cmake`:
+
+```bat
+cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DOpenCV_DIR=C:/libs/opencv -DLIBUSB_INCLUDE_DIR=C:/libs/libusb/include -DLIBUSB_LIBRARY=C:/libs/libusb/lib/usb-1.0.lib
+cmake --build build
+ctest --test-dir build
+```
+
+libusb reaches a device through Microsoft's WinUSB driver, which Windows does
+not choose for this scanner by itself. A tool such as
+[Zadig](https://zadig.akeo.ie) can assign it. This is untested as well, and
+**EXStar should no longer find the scanner** until its own driver is back.
+
+Windows has no `SIGUSR1`: another program controls `einstar-rgbd` through the
+file `OUT_DIR/ask`, with the word `press` or `stop`.
 
 ## Provenance
 
